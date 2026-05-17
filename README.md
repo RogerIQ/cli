@@ -1,7 +1,3 @@
-> **Mirror.** This repository is auto-synced from the [`cli/`](https://github.com/seangeng/rogeriq/tree/main/cli)
-> subdirectory of the rogeriq monorepo on every push to main. **Open issues + PRs there, not here** — anything filed
-> against this repo will be overwritten on the next sync. Releases are published to npm from the monorepo.
-
 # `@rogeriq/cli`
 
 Command-line interface for [RogerIQ](https://rogeriq.com). Manage tickets,
