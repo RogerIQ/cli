@@ -1,0 +1,48 @@
+{
+  "name": "@rogeriq/cli",
+  "version": "0.3.0",
+  "description": "Command-line interface for RogerIQ. Manage conversations, projects, knowledge base, widget, integrations, and webhooks from your terminal or AI agents.",
+  "license": "MIT",
+  "homepage": "https://docs.rogeriq.com/cli/install",
+  "bugs": {
+    "url": "https://github.com/RogerIQ/cli/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RogerIQ/cli.git"
+  },
+  "type": "module",
+  "bin": {
+    "rogeriq": "./dist/index.mjs"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "AGENTS.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --platform=node --target=node18 --format=esm --outfile=dist/index.mjs --banner:js='#!/usr/bin/env node' --packages=external",
+    "dev": "esbuild src/index.ts --bundle --platform=node --target=node18 --format=esm --outfile=dist/index.mjs --banner:js='#!/usr/bin/env node' --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "rogeriq",
+    "cli",
+    "customer-support",
+    "helpdesk",
+    "ai-agent",
+    "mcp"
+  ]
+}
