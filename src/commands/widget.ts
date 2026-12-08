@@ -17,12 +17,15 @@ export const widget: CommandGroup = {
     },
     set: {
       summary: "Update widget config",
-      usage: "rogeriq widget set [--theme dark|light] [--launcher circle|rounded] [--primary-color '#xxxxxx'] [--position bottom-right] [--json-patch '{...}']",
+      usage: "rogeriq widget set [--theme light|dark|auto] [--color '#xxxxxx'] [--position bottom-right|bottom-left] [--title '...'] [--subtitle '...'] [--greeting '...'] [--json-patch '{...}']",
       flags: [
         { name: "theme", type: "string" },
-        { name: "launcher", type: "string" },
+        { name: "color", type: "string" },
         { name: "primary-color", type: "string" },
         { name: "position", type: "string" },
+        { name: "title", type: "string" },
+        { name: "subtitle", type: "string" },
+        { name: "greeting", type: "string" },
         { name: "welcome-message", type: "string" },
         { name: "json-patch", type: "string" },
       ],
@@ -31,14 +34,32 @@ export const widget: CommandGroup = {
         const pid = client.requireProject();
         let body: Record<string, unknown> = {};
         if (flags["json-patch"]) {
-          try { body = JSON.parse(flags["json-patch"] as string); }
-          catch { throw new CliError("--json-patch must be valid JSON", "BAD_JSON", 1); }
+          try {
+            const parsed = JSON.parse(flags["json-patch"] as string);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error("not object");
+            }
+            body = parsed as Record<string, unknown>;
+          } catch {
+            throw new CliError("--json-patch must be valid JSON", "BAD_JSON", 1);
+          }
         }
         if (flags["theme"]) body["theme"] = flags["theme"];
-        if (flags["launcher"]) body["launcher_style"] = flags["launcher"];
-        if (flags["primary-color"]) body["primary_color"] = flags["primary-color"];
+        const color = (flags["color"] ?? flags["primary-color"]) as string | undefined;
+        if (color) body["color"] = color;
         if (flags["position"]) body["position"] = flags["position"];
-        if (flags["welcome-message"]) body["welcome_message"] = flags["welcome-message"];
+        const greeting = (flags["greeting"] ?? flags["welcome-message"]) as string | undefined;
+        if (greeting) body["welcome_message"] = greeting;
+        if (flags["title"] || flags["subtitle"]) {
+          const existingLabels =
+            body["labels_json"] && typeof body["labels_json"] === "object" && !Array.isArray(body["labels_json"])
+              ? (body["labels_json"] as Record<string, unknown>)
+              : {};
+          const labels: Record<string, unknown> = { ...existingLabels };
+          if (flags["title"]) labels["chatHeadingTitle"] = flags["title"];
+          if (flags["subtitle"]) labels["chatHeadingSublabel"] = flags["subtitle"];
+          body["labels_json"] = labels;
+        }
         if (Object.keys(body).length === 0) throw new CliError("No fields to update", "NO_UPDATES", 1);
         const res = await client.patch<unknown>(`/api/v1/projects/${pid}/widget/config`, body);
         emit((res.raw as { data?: unknown })?.data ?? res.raw);

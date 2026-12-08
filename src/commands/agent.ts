@@ -17,7 +17,7 @@ export const agent: CommandGroup = {
     },
     config: {
       summary: "Get or update agent config",
-      usage: "rogeriq agent config [--mode autopilot|copilot|assist] [--model openai/gpt-4o]",
+      usage: "rogeriq agent config [--mode off|autopilot|copilot|assist] [--model openai/gpt-4o] [--tone ...] [--persona ...]",
       flags: [
         { name: "mode", type: "string" },
         { name: "model", type: "string" },
@@ -28,10 +28,24 @@ export const agent: CommandGroup = {
         const client = new ApiClient({ projectId: flags["project"] as string | undefined });
         const pid = client.requireProject();
         const body: Record<string, unknown> = {};
-        if (flags["mode"]) body["agent_mode"] = flags["mode"];
+        if (flags["mode"]) {
+          const mode = String(flags["mode"]);
+          if (!["off", "autopilot", "copilot", "assist"].includes(mode)) {
+            throw new CliError(
+              `Invalid --mode "${mode}". Expected one of: off, autopilot, copilot, assist`,
+              "INVALID_MODE",
+              1,
+            );
+          }
+          body["agent_mode"] = mode;
+        }
         if (flags["model"]) body["ai_model"] = flags["model"];
-        if (flags["persona"]) body["persona"] = flags["persona"];
-        if (flags["tone"]) body["tone"] = flags["tone"];
+        const settings: Record<string, unknown> = {};
+        if (flags["tone"]) settings["tone"] = flags["tone"];
+        if (flags["persona"]) settings["persona"] = flags["persona"];
+        if (Object.keys(settings).length > 0) {
+          body["settings"] = settings;
+        }
         if (Object.keys(body).length === 0) {
           const res = await client.get<unknown>(`/api/v1/projects/${pid}/agent/config`);
           emit((res.raw as { data?: unknown })?.data ?? res.raw);
@@ -45,8 +59,17 @@ export const agent: CommandGroup = {
       summary: "List available LLM models",
       async run() {
         const client = new ApiClient();
-        const res = await client.get<unknown>(`/api/projects/agent/models`);
-        emit((res.raw as { data?: unknown })?.data ?? res.raw);
+        try {
+          const res = await client.get<unknown>(`/api/v1/models`);
+          emit((res.raw as { data?: unknown })?.data ?? res.raw);
+        } catch (err) {
+          if (err instanceof CliError && err.statusCode === 404) {
+            const res = await client.get<unknown>(`/api/projects/models`);
+            emit((res.raw as { data?: unknown })?.data ?? res.raw);
+            return;
+          }
+          throw err;
+        }
       },
     },
     respond: {
@@ -96,7 +119,7 @@ export const agent: CommandGroup = {
       async run({ flags }) {
         const client = new ApiClient({ projectId: flags["project"] as string | undefined });
         const pid = client.requireProject();
-        const res = await client.get<unknown>(`/api/projects/${pid}/agent/knowledge-map`);
+        const res = await client.get<unknown>(`/api/v1/projects/${pid}/agent/knowledge-map`);
         emit((res.raw as { data?: unknown })?.data ?? res.raw);
       },
     },

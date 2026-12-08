@@ -1,9 +1,9 @@
 # Using `rogeriq` from AI agents
 
-This document describes how to drive the RogerIQ CLI from an AI agent
-(Claude, GPT, Codex, internal tooling). The CLI is built for headless use:
+This document describes how to drive the RogerIQ CLI (`v1.0.0`) from an AI agent
+(Claude, GPT, Codex, Cursor, internal tooling). The CLI is built for headless use:
 no interactive prompts when env vars are set, machine-readable output,
-structured error codes, and an MCP transport for direct LLM tool calls.
+structured error codes, a local stdio MCP server, and hosted Remote Streamable HTTP MCP.
 
 ## Setup
 
@@ -50,33 +50,50 @@ vars instead.
   retry/abort decisions.
 
 - Rate limits: the API returns `X-RateLimit-Remaining` headers and on 429
-  the CLI auto-retries once after the server-suggested delay. Agents
-  don't need to handle 429 manually for short waits.
+  the CLI auto-retries with bounded jittered backoff. Agents don't need to
+  handle 429 manually for short waits.
 
-## Two ways to use it
+## Three ways to use RogerIQ from an agent
 
-### 1) Shell out to `rogeriq`
+### 1) Hosted Remote MCP (Streamable HTTP — zero local install)
 
-Best for any agent harness that can invoke commands and read stdout:
+Connect Claude Code, Claude Desktop, or Cursor directly to the hosted MCP
+endpoint `https://api.rogeriq.com/mcp` using Bearer auth:
 
 ```bash
-# List open tickets, then pick high-priority ones
-rogeriq conversations list --status open --priority high --json \
-  | jq '.[] | { id, subject, contact_id }'
-
-# Reply on a conversation
-rogeriq conversations reply con_xxx "On it — checking now."
-
-# Trigger AI to draft + send a response
-rogeriq agent respond con_xxx
+# Print ready-to-paste JSON configs for Claude Code, Claude Desktop, and Cursor
+rogeriq mcp --remote
+# or
+rogeriq mcp config
 ```
 
-### 2) MCP (recommended for Claude)
+**Claude Code one-liner:**
 
-Run `rogeriq mcp` as an MCP server (stdio). Tools are exposed natively
-and the LLM doesn't have to know shell syntax.
+```bash
+claude mcp add --transport http rogeriq https://api.rogeriq.com/mcp \
+  --header "Authorization: Bearer $RIQ_API_KEY"
+```
 
-**Claude Desktop / Claude Code config:**
+**Claude Desktop / Cursor JSON config:**
+
+```json
+{
+  "mcpServers": {
+    "rogeriq": {
+      "url": "https://api.rogeriq.com/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_RIQ_API_KEY"
+      }
+    }
+  }
+}
+```
+
+### 2) Local stdio MCP (`rogeriq mcp`)
+
+Run `rogeriq mcp` as a local MCP server (JSON-RPC 2.0 over stdio, protocol
+`2025-06-18`) with tool annotations (`readOnlyHint`, `destructiveHint`,
+`idempotentHint`):
 
 ```json
 {
@@ -94,40 +111,76 @@ and the LLM doesn't have to know shell syntax.
 }
 ```
 
-Then the model can call tools like `list_conversations`,
-`reply_to_conversation`, `update_conversation`, `search_knowledge_base`,
-`agent_respond`, `update_widget_config`, etc.
+Run `rogeriq mcp list-tools` for the full tool list, input schemas, and annotations.
 
-Run `rogeriq mcp list-tools` for the full schema.
+### 3) Shell out to `rogeriq`
+
+Best for any agent harness that can invoke commands and read stdout:
+
+```bash
+# Conversations & AI agent
+rogeriq conversations list --status open --priority high --json
+rogeriq conversations reply con_xxx "On it — checking now."
+rogeriq agent models
+rogeriq agent config --mode copilot --tone concise --persona "Senior support engineer"
+rogeriq agent knowledge-map
+rogeriq agent respond con_xxx
+
+# AI drafts (human-in-the-loop review)
+rogeriq drafts list con_xxx
+rogeriq drafts generate con_xxx
+rogeriq drafts approve con_xxx drf_xxx
+rogeriq drafts discard con_xxx drf_xxx
+
+# Project & customer memory
+rogeriq memory list --status active
+rogeriq memory add --title "Refund window" --content "30 days from delivery" --category billing
+rogeriq memory delete mem_xxx
+rogeriq memory customer cnt_xxx
+rogeriq memory add-note cnt_xxx --note "Prefers email updates"
+
+# Pending AI action approvals
+rogeriq approvals list --status pending
+rogeriq approvals approve act_xxx
+rogeriq approvals reject act_xxx --reason "Exceeds refund policy"
+
+# Knowledge base
+rogeriq kb create --title "Refund policy" --content-file refund.md --category billing --status published
+rogeriq kb ingest-url https://docs.example.com/returns --category billing --status published
+rogeriq kb search "how to refund"
+
+# Widget, forms, analytics, integrations
+rogeriq widget set --theme dark --color "#2563EB" --position bottom-right --title "Support" --greeting "How can we help?"
+rogeriq forms create --name "Contact us" --fields '[{"type":"email","label":"Email","required":true}]'
+rogeriq analytics overview --days 30
+rogeriq integrations connect medusa --url https://store.example.com --api-key sk_xxx
+rogeriq integrations connect stripe --secret-key sk_live_xxx
+```
 
 ## Common workflows
 
 ### Triage queue
 
 ```bash
-# Get oldest open tickets
-rogeriq conversations list --status open --json \
-  | jq -r '.[] | .id'
-
-# For each, classify + tag
+# List open tickets and classify each
 for id in $(rogeriq conversations list --status open --quiet); do
   rogeriq agent classify "$id"
 done
 ```
 
-### Auto-respond high-confidence tickets
+### Copilot draft review loop
 
 ```bash
-for id in $(rogeriq conversations list --status open --quiet); do
-  rogeriq agent respond "$id"   # respects agent_mode (autopilot/copilot)
-done
+rogeriq drafts generate con_xxx
+rogeriq drafts list con_xxx
+rogeriq drafts approve con_xxx drf_xxx
 ```
 
-### Ingest a docs site into KB
+### Ingest docs into KB
 
 ```bash
+rogeriq kb ingest-url https://docs.example.com/getting-started --status published
 rogeriq kb crawl https://docs.example.com
-# Poll status
 rogeriq kb crawl status crawl_xxx
 ```
 
@@ -137,7 +190,7 @@ rogeriq kb crawl status crawl_xxx
 rogeriq webhooks create \
   --url https://yourapp.com/rogeriq-hook \
   --events 'conversation.*,message.created'
-rogeriq webhooks test wh_xxx     # immediate sample event
+rogeriq webhooks test wh_xxx
 rogeriq webhooks deliveries wh_xxx
 ```
 
@@ -157,16 +210,16 @@ Many agents work across multiple projects. Either:
 
 ## Safety
 
-- Destructive commands (`projects delete`, `keys revoke`, `kb delete`)
+- Destructive commands (`projects delete`, `keys revoke`, `kb delete`, `memory delete`, `approvals reject`, `drafts discard`)
   do **not** prompt. Build confirmation into your agent if needed.
-- API keys are scoped (`read` / `write` / `admin`). Give agents a
+- API keys are scoped (`read` / `write` / `admin` or granular `resource:read|write`). Give agents a
   least-privilege key.
-- All actions are audited server-side (audit log) with the API key id.
+- All actions are audited server-side with the API key id.
 
 ## Discoverability
 
 - `rogeriq --help` lists commands.
 - `rogeriq <group>` lists subcommands.
 - `rogeriq <group> <cmd> --help` shows flags + examples.
-- OpenAPI spec: `GET /api/v1/openapi.json` (use for codegen, agent
-  function-call schemas, etc).
+- `rogeriq mcp list-tools` dumps all MCP tool schemas + annotations.
+- OpenAPI spec: `GET /api/v1/openapi.json`.

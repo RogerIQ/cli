@@ -29,31 +29,49 @@ export const forms: CommandGroup = {
       },
     },
     create: {
-      summary: "Create a form (pass schema as JSON or file)",
-      usage: "rogeriq forms create --name 'Contact us' --schema-file form.json",
+      summary: "Create a form (pass fields as JSON or file)",
+      usage: "rogeriq forms create --name 'Contact us' --fields '[...]' | --fields-file fields.json",
       flags: [
         { name: "name", type: "string" },
+        { name: "fields", type: "string" },
+        { name: "fields-file", type: "string" },
         { name: "schema", type: "string" },
         { name: "schema-file", type: "string" },
       ],
       async run({ flags }) {
         const name = flags["name"] as string | undefined;
         if (!name) throw new CliError("--name required", "MISSING_NAME", 1);
-        let schema: unknown;
-        if (flags["schema-file"]) schema = JSON.parse(readFileSync(flags["schema-file"] as string, "utf8"));
-        else if (flags["schema"]) schema = JSON.parse(flags["schema"] as string);
-        else throw new CliError("--schema or --schema-file required", "MISSING_SCHEMA", 1);
+        const fileFlag = (flags["fields-file"] ?? flags["schema-file"]) as string | undefined;
+        const rawFlag = (flags["fields"] ?? flags["schema"]) as string | undefined;
+        let fields: unknown;
+        if (fileFlag) {
+          try {
+            fields = JSON.parse(readFileSync(fileFlag, "utf8"));
+          } catch {
+            throw new CliError("--fields-file must contain valid JSON", "BAD_JSON", 1);
+          }
+        } else if (rawFlag !== undefined) {
+          try {
+            fields = JSON.parse(rawFlag);
+          } catch {
+            throw new CliError("--fields must be valid JSON", "BAD_JSON", 1);
+          }
+        } else {
+          throw new CliError("--fields or --fields-file required", "MISSING_FIELDS", 1);
+        }
         const client = new ApiClient({ projectId: flags["project"] as string | undefined });
         const pid = client.requireProject();
-        const res = await client.post<unknown>(`/api/v1/projects/${pid}/forms`, { name, schema });
+        const res = await client.post<unknown>(`/api/v1/projects/${pid}/forms`, { name, fields });
         emit((res.raw as { data?: unknown })?.data ?? res.raw);
       },
     },
     update: {
       summary: "Update a form",
-      usage: "rogeriq forms update <id> [--name ...] [--schema-file ...]",
+      usage: "rogeriq forms update <id> [--name ...] [--fields '[...]'] [--fields-file fields.json]",
       flags: [
         { name: "name", type: "string" },
+        { name: "fields", type: "string" },
+        { name: "fields-file", type: "string" },
         { name: "schema", type: "string" },
         { name: "schema-file", type: "string" },
       ],
@@ -62,8 +80,21 @@ export const forms: CommandGroup = {
         if (!id) throw new CliError("Usage: rogeriq forms update <id>", "BAD_USAGE", 1);
         const body: Record<string, unknown> = {};
         if (flags["name"]) body["name"] = flags["name"];
-        if (flags["schema-file"]) body["schema"] = JSON.parse(readFileSync(flags["schema-file"] as string, "utf8"));
-        else if (flags["schema"]) body["schema"] = JSON.parse(flags["schema"] as string);
+        const fileFlag = (flags["fields-file"] ?? flags["schema-file"]) as string | undefined;
+        const rawFlag = (flags["fields"] ?? flags["schema"]) as string | undefined;
+        if (fileFlag) {
+          try {
+            body["fields"] = JSON.parse(readFileSync(fileFlag, "utf8"));
+          } catch {
+            throw new CliError("--fields-file must contain valid JSON", "BAD_JSON", 1);
+          }
+        } else if (rawFlag !== undefined) {
+          try {
+            body["fields"] = JSON.parse(rawFlag);
+          } catch {
+            throw new CliError("--fields must be valid JSON", "BAD_JSON", 1);
+          }
+        }
         if (Object.keys(body).length === 0) throw new CliError("No updates provided", "NO_UPDATES", 1);
         const client = new ApiClient({ projectId: flags["project"] as string | undefined });
         const pid = client.requireProject();

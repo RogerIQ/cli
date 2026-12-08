@@ -7,12 +7,23 @@ export const analytics: CommandGroup = {
   subcommands: {
     overview: {
       summary: "Project analytics overview",
-      flags: [{ name: "period", type: "string" }],
+      usage: "rogeriq analytics overview [--days 30]",
+      flags: [
+        { name: "days", type: "string" },
+        { name: "period", type: "string" },
+      ],
       async run({ flags }) {
         const client = new ApiClient({ projectId: flags["project"] as string | undefined });
         const pid = client.requireProject();
-        const qs = flags["period"] ? `?period=${flags["period"]}` : "";
-        const res = await client.get<unknown>(`/api/projects/${pid}/analytics/overview${qs}`);
+        const qs = new URLSearchParams();
+        if (flags["days"]) {
+          qs.set("days", String(flags["days"]));
+        } else if (flags["period"]) {
+          qs.set("period", String(flags["period"]));
+        } else {
+          qs.set("days", "30");
+        }
+        const res = await client.get<unknown>(`/api/v1/projects/${pid}/analytics/overview?${qs}`);
         emit((res.raw as { data?: unknown })?.data ?? res.raw);
       },
     },

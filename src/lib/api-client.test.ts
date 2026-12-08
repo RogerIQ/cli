@@ -115,4 +115,53 @@ describe("ApiClient", () => {
     delete process.env["RIQ_API_KEY"];
     expect(() => new ApiClient()).toThrowError(CliError);
   });
+
+  it("bounds persistent 429 retries to maxRetries (never loops infinitely)", async () => {
+    const fetchMock = vi.fn().mockImplementation(async () =>
+      jsonResponse({ error: "rate limited", code: "RATE_LIMITED", retry_after: 0 }, { status: 429 }),
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const client = new ApiClient();
+    await expect(client.get("/api/x")).rejects.toMatchObject({
+      code: "RATE_LIMITED",
+      statusCode: 429,
+      exitCode: 4,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("honors Retry-After HTTP header when body omits retry_after", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { error: "rate limited", code: "RATE_LIMITED" },
+          { status: 429, headers: { "Retry-After": "0" } },
+        ),
+      )
+      .mockResolvedValueOnce(jsonResponse({ data: { ok: true } }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const client = new ApiClient();
+    const res = await client.get<{ ok: boolean }>("/api/x");
+    expect(res.data).toEqual({ ok: true });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries transient 5xx and network errors boundedly and attaches timeout AbortSignal", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("connection reset"))
+      .mockResolvedValueOnce(jsonResponse({ error: "unavailable" }, { status: 503 }))
+      .mockResolvedValueOnce(jsonResponse({ data: { recovered: true } }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const client = new ApiClient({ maxRetries: 2, timeoutMs: 15_000 });
+    const res = await client.get<{ recovered: boolean }>("/api/x");
+    expect(res.data).toEqual({ recovered: true });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const init = fetchMock.mock.calls[0]![1] as RequestInit;
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+  });
 });

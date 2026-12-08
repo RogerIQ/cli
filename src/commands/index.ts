@@ -15,6 +15,9 @@ import { forms } from "./forms.js";
 import { beacons } from "./beacons.js";
 import { webhooks } from "./webhooks.js";
 import { analytics } from "./analytics.js";
+import { drafts } from "./drafts.js";
+import { memory } from "./memory.js";
+import { approvals } from "./approvals.js";
 import { status } from "./status.js";
 import { mcp } from "./mcp.js";
 
@@ -41,6 +44,9 @@ export const commands: Record<string, CommandGroup> = {
   messages,
   contacts,
   agent,
+  drafts,
+  memory,
+  approvals,
   kb,
   widget,
   integrations,

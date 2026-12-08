@@ -252,15 +252,23 @@ function configPath() {
 }
 
 // src/lib/api-client.ts
+var DEFAULT_MAX_RETRIES = 2;
+var DEFAULT_TIMEOUT_MS = 3e4;
+var MAX_RETRY_AFTER_SECONDS = 30;
+var TRANSIENT_5XX_STATUSES = /* @__PURE__ */ new Set([500, 502, 503, 504]);
 var ApiClient = class {
   apiBase;
   apiKey;
+  maxRetries;
+  timeoutMs;
   projectId;
   orgId;
   constructor(opts = {}) {
     const cfg = loadConfig();
     this.apiBase = (opts.apiBase ?? cfg.apiBase).replace(/\/$/, "");
     this.apiKey = opts.apiKey ?? cfg.apiKey ?? "";
+    this.maxRetries = Math.max(0, opts.maxRetries ?? DEFAULT_MAX_RETRIES);
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.projectId = opts.projectId ?? cfg.projectId;
     this.orgId = cfg.orgId;
     if (!this.apiKey) {
@@ -275,61 +283,87 @@ var ApiClient = class {
     const url = path.startsWith("http") ? path : `${this.apiBase}${path}`;
     const headers = {
       "X-API-Key": this.apiKey,
-      "User-Agent": `rogeriq-cli/0.3.0 node/${process.versions.node}`,
+      "User-Agent": `rogeriq-cli/1.0.0 node/${process.versions.node}`,
       "Accept": "application/json",
       ...init.headers
     };
     if (body !== void 0) headers["Content-Type"] = "application/json";
-    let res;
-    try {
-      res = await fetch(url, {
-        method,
-        headers,
-        body: body === void 0 ? void 0 : JSON.stringify(body),
-        ...init
-      });
-    } catch (e) {
-      throw new CliError(
-        `Network error contacting ${url}: ${e instanceof Error ? e.message : String(e)}`,
-        "NETWORK_ERROR",
-        2
-      );
-    }
-    const requestId = res.headers.get("X-Request-Id") ?? void 0;
-    const limit = res.headers.get("X-RateLimit-Limit");
-    const remaining = res.headers.get("X-RateLimit-Remaining");
-    const resetAt = res.headers.get("X-RateLimit-Reset");
-    const rateLimit = limit ? {
-      limit: Number(limit),
-      remaining: Number(remaining),
-      resetAt: Number(resetAt)
-    } : void 0;
-    const text = await res.text();
-    let parsed = void 0;
-    if (text) {
+    const serializedBody = body === void 0 ? void 0 : JSON.stringify(body);
+    const callerSignal = init.signal ?? void 0;
+    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      const signal = buildRequestSignal(this.timeoutMs, callerSignal);
+      let res;
       try {
-        parsed = JSON.parse(text);
-      } catch {
-        parsed = text;
+        res = await fetch(url, {
+          ...init,
+          method,
+          headers,
+          body: serializedBody,
+          signal
+        });
+      } catch (e) {
+        if (!callerSignal?.aborted && attempt < this.maxRetries) {
+          await sleep(computeJitteredBackoffMs(attempt));
+          continue;
+        }
+        throw new CliError(
+          `Network error contacting ${url}: ${e instanceof Error ? e.message : String(e)}`,
+          "NETWORK_ERROR",
+          2
+        );
       }
-    }
-    if (!res.ok) {
-      const err = parsed;
-      const code = err?.code ?? `HTTP_${res.status}`;
-      const message = err?.error ?? `Request failed: ${res.status} ${res.statusText}`;
-      const exitCode = res.status === 401 || res.status === 403 ? 3 : res.status === 429 ? 4 : 2;
-      if (res.status === 429 && typeof err?.retry_after === "number" && err.retry_after >= 0 && err.retry_after <= 30) {
-        await sleep(err.retry_after * 1e3);
-        return this.request(method, path, body, init);
+      const requestId = res.headers.get("X-Request-Id") ?? void 0;
+      const limit = res.headers.get("X-RateLimit-Limit");
+      const remaining = res.headers.get("X-RateLimit-Remaining");
+      const resetAt = res.headers.get("X-RateLimit-Reset");
+      const rateLimit = limit ? {
+        limit: Number(limit),
+        remaining: Number(remaining),
+        resetAt: Number(resetAt)
+      } : void 0;
+      const text = await res.text();
+      let parsed = void 0;
+      if (text) {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = text;
+        }
       }
-      const ce = new CliError(message, code, exitCode);
-      ce.requestId = requestId;
-      ce.statusCode = res.status;
-      ce.issues = err?.issues;
-      throw ce;
+      if (!res.ok) {
+        const err = parsed && typeof parsed === "object" ? parsed : {};
+        const code = err?.code ?? `HTTP_${res.status}`;
+        const message = err?.error ?? `Request failed: ${res.status} ${res.statusText}`;
+        const exitCode = res.status === 401 || res.status === 403 ? 3 : res.status === 429 ? 4 : 2;
+        const retryAfter = resolveRetryAfterSeconds(err?.retry_after, res.headers.get("Retry-After"));
+        const canRetry = attempt < this.maxRetries && !callerSignal?.aborted;
+        if (canRetry && res.status === 429) {
+          if (retryAfter !== void 0 && retryAfter > MAX_RETRY_AFTER_SECONDS) {
+            const ce2 = new CliError(message, code, exitCode);
+            ce2.requestId = requestId;
+            ce2.statusCode = res.status;
+            ce2.issues = err?.issues;
+            throw ce2;
+          }
+          const delayMs = retryAfter !== void 0 ? retryAfter === 0 ? 0 : retryAfter * 1e3 + Math.floor(Math.random() * 100) : computeJitteredBackoffMs(attempt);
+          await sleep(delayMs);
+          continue;
+        }
+        if (canRetry && TRANSIENT_5XX_STATUSES.has(res.status)) {
+          const delayMs = retryAfter !== void 0 && retryAfter <= MAX_RETRY_AFTER_SECONDS ? retryAfter === 0 ? 0 : retryAfter * 1e3 + Math.floor(Math.random() * 100) : computeJitteredBackoffMs(attempt);
+          await sleep(delayMs);
+          continue;
+        }
+        const ce = new CliError(message, code, exitCode);
+        ce.requestId = requestId;
+        ce.statusCode = res.status;
+        ce.issues = err?.issues;
+        throw ce;
+      }
+      const data = parsed?.data;
+      return { data, raw: parsed, status: res.status, requestId, rateLimit };
     }
-    const data = parsed?.data;
-    return { data, raw: parsed, status: res.status, requestId, rateLimit };
+    throw new CliError(`Request failed after ${this.maxRetries + 1} attempts`, "RETRY_EXHAUSTED", 2);
   }
   get(path) {
     return this.request("GET", path);
@@ -367,7 +401,39 @@ var ApiClient = class {
     return this.orgId;
   }
 };
+function buildRequestSignal(timeoutMs, callerSignal) {
+  const timeoutSignal = timeoutMs > 0 && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(timeoutMs) : void 0;
+  if (callerSignal && timeoutSignal) {
+    if (typeof AbortSignal.any === "function") {
+      return AbortSignal.any([callerSignal, timeoutSignal]);
+    }
+    return callerSignal;
+  }
+  return callerSignal ?? timeoutSignal;
+}
+function resolveRetryAfterSeconds(bodyRetryAfter, headerValue) {
+  if (typeof bodyRetryAfter === "number" && Number.isFinite(bodyRetryAfter) && bodyRetryAfter >= 0) {
+    return bodyRetryAfter;
+  }
+  if (!headerValue) return void 0;
+  const trimmed = headerValue.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    return Number.isFinite(secs) && secs >= 0 ? secs : void 0;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, Math.ceil((dateMs - Date.now()) / 1e3));
+  }
+  return void 0;
+}
+function computeJitteredBackoffMs(attempt) {
+  const baseMs = 200 * Math.pow(2, attempt);
+  const jitterMs = Math.floor(Math.random() * 150);
+  return baseMs + jitterMs;
+}
 function sleep(ms) {
+  if (ms <= 0) return Promise.resolve();
   return new Promise((r) => setTimeout(r, ms));
 }
 
@@ -1199,7 +1265,7 @@ var agent = {
     },
     config: {
       summary: "Get or update agent config",
-      usage: "rogeriq agent config [--mode autopilot|copilot|assist] [--model openai/gpt-4o]",
+      usage: "rogeriq agent config [--mode off|autopilot|copilot|assist] [--model openai/gpt-4o] [--tone ...] [--persona ...]",
       flags: [
         { name: "mode", type: "string" },
         { name: "model", type: "string" },
@@ -1210,10 +1276,24 @@ var agent = {
         const client = new ApiClient({ projectId: flags["project"] });
         const pid = client.requireProject();
         const body = {};
-        if (flags["mode"]) body["agent_mode"] = flags["mode"];
+        if (flags["mode"]) {
+          const mode = String(flags["mode"]);
+          if (!["off", "autopilot", "copilot", "assist"].includes(mode)) {
+            throw new CliError(
+              `Invalid --mode "${mode}". Expected one of: off, autopilot, copilot, assist`,
+              "INVALID_MODE",
+              1
+            );
+          }
+          body["agent_mode"] = mode;
+        }
         if (flags["model"]) body["ai_model"] = flags["model"];
-        if (flags["persona"]) body["persona"] = flags["persona"];
-        if (flags["tone"]) body["tone"] = flags["tone"];
+        const settings = {};
+        if (flags["tone"]) settings["tone"] = flags["tone"];
+        if (flags["persona"]) settings["persona"] = flags["persona"];
+        if (Object.keys(settings).length > 0) {
+          body["settings"] = settings;
+        }
         if (Object.keys(body).length === 0) {
           const res2 = await client.get(`/api/v1/projects/${pid}/agent/config`);
           emit(res2.raw?.data ?? res2.raw);
@@ -1227,8 +1307,17 @@ var agent = {
       summary: "List available LLM models",
       async run() {
         const client = new ApiClient();
-        const res = await client.get(`/api/projects/agent/models`);
-        emit(res.raw?.data ?? res.raw);
+        try {
+          const res = await client.get(`/api/v1/models`);
+          emit(res.raw?.data ?? res.raw);
+        } catch (err) {
+          if (err instanceof CliError && err.statusCode === 404) {
+            const res = await client.get(`/api/projects/models`);
+            emit(res.raw?.data ?? res.raw);
+            return;
+          }
+          throw err;
+        }
       }
     },
     respond: {
@@ -1278,7 +1367,7 @@ var agent = {
       async run({ flags }) {
         const client = new ApiClient({ projectId: flags["project"] });
         const pid = client.requireProject();
-        const res = await client.get(`/api/projects/${pid}/agent/knowledge-map`);
+        const res = await client.get(`/api/v1/projects/${pid}/agent/knowledge-map`);
         emit(res.raw?.data ?? res.raw);
       }
     }
@@ -1318,11 +1407,12 @@ var kb = {
     },
     create: {
       summary: "Create an article",
-      usage: "rogeriq kb create --title 'Title' [--content-file path.md] [--content 'inline'] [--category-id ...]",
+      usage: "rogeriq kb create --title 'Title' [--content-file path.md] [--content 'inline'] [--category ...] [--status draft|published]",
       flags: [
         { name: "title", type: "string" },
         { name: "content", type: "string" },
         { name: "content-file", type: "string" },
+        { name: "category", type: "string" },
         { name: "category-id", type: "string" },
         { name: "status", type: "string" }
       ],
@@ -1335,7 +1425,8 @@ var kb = {
         if (flags["content-file"]) content = readFileSync2(flags["content-file"], "utf8");
         if (!content) throw new CliError("--content or --content-file is required", "MISSING_CONTENT", 1);
         const body = { title, content };
-        if (flags["category-id"]) body["category_id"] = flags["category-id"];
+        const category = flags["category"] ?? flags["category-id"];
+        if (category) body["category"] = category;
         if (flags["status"]) body["status"] = flags["status"];
         const res = await client.post(`/api/v1/projects/${pid}/kb/articles`, body);
         emit(res.raw?.data ?? res.raw);
@@ -1343,11 +1434,13 @@ var kb = {
     },
     update: {
       summary: "Update an article",
-      usage: "rogeriq kb update <id> [--title ...] [--content-file ...] [--status published|draft]",
+      usage: "rogeriq kb update <id> [--title ...] [--content-file ...] [--category ...] [--status published|draft]",
       flags: [
         { name: "title", type: "string" },
         { name: "content", type: "string" },
         { name: "content-file", type: "string" },
+        { name: "category", type: "string" },
+        { name: "category-id", type: "string" },
         { name: "status", type: "string" }
       ],
       async run({ positional, flags }) {
@@ -1359,6 +1452,8 @@ var kb = {
         if (flags["title"]) body["title"] = flags["title"];
         if (flags["content-file"]) body["content"] = readFileSync2(flags["content-file"], "utf8");
         else if (flags["content"]) body["content"] = flags["content"];
+        const category = flags["category"] ?? flags["category-id"];
+        if (category) body["category"] = category;
         if (flags["status"]) body["status"] = flags["status"];
         if (Object.keys(body).length === 0) throw new CliError("No updates provided", "NO_UPDATES", 1);
         const res = await client.patch(`/api/v1/projects/${pid}/kb/articles/${id}`, body);
@@ -1401,9 +1496,32 @@ var kb = {
         emit(res.raw?.data ?? res.raw);
       }
     },
+    "ingest-url": {
+      summary: "Ingest a URL into the knowledge base",
+      usage: "rogeriq kb ingest-url <url> [--category <cat>] [--status draft|published]",
+      flags: [
+        { name: "category", type: "string" },
+        { name: "status", type: "string" }
+      ],
+      async run({ positional, flags }) {
+        const [url] = positional;
+        if (!url) throw new CliError("Usage: rogeriq kb ingest-url <url> [--category <cat>] [--status draft|published]", "BAD_USAGE", 1);
+        const client = new ApiClient({ projectId: flags["project"] });
+        const pid = client.requireProject();
+        const body = { url };
+        if (flags["category"]) body["category"] = flags["category"];
+        if (flags["status"]) body["status"] = flags["status"];
+        const res = await client.post(`/api/v1/projects/${pid}/kb/ingest-url`, body);
+        emit(res.raw?.data ?? res.raw);
+      }
+    },
     ingest: {
       summary: "Ingest a URL or file as a KB article",
-      usage: "rogeriq kb ingest <url-or-file>",
+      usage: "rogeriq kb ingest <url-or-file> [--category <cat>] [--status draft|published]",
+      flags: [
+        { name: "category", type: "string" },
+        { name: "status", type: "string" }
+      ],
       async run({ positional, flags }) {
         const [target] = positional;
         if (!target) throw new CliError("Usage: rogeriq kb ingest <url-or-file>", "BAD_USAGE", 1);
@@ -1411,13 +1529,19 @@ var kb = {
         const pid = client.requireProject();
         const isUrl = /^https?:\/\//.test(target);
         if (isUrl) {
-          const res = await client.post(`/api/projects/${pid}/kb/ingest-url`, { url: target });
+          const body = { url: target };
+          if (flags["category"]) body["category"] = flags["category"];
+          if (flags["status"]) body["status"] = flags["status"];
+          const res = await client.post(`/api/v1/projects/${pid}/kb/ingest-url`, body);
           emit(res.raw?.data ?? res.raw);
         } else {
           statSync(target);
           const content = readFileSync2(target, "utf8");
           const title = target.split("/").pop().replace(/\.[^.]+$/, "");
-          const res = await client.post(`/api/v1/projects/${pid}/kb/articles`, { title, content });
+          const body = { title, content };
+          if (flags["category"]) body["category"] = flags["category"];
+          if (flags["status"]) body["status"] = flags["status"];
+          const res = await client.post(`/api/v1/projects/${pid}/kb/articles`, body);
           emit(res.raw?.data ?? res.raw);
         }
       }
@@ -1472,12 +1596,15 @@ var widget = {
     },
     set: {
       summary: "Update widget config",
-      usage: "rogeriq widget set [--theme dark|light] [--launcher circle|rounded] [--primary-color '#xxxxxx'] [--position bottom-right] [--json-patch '{...}']",
+      usage: "rogeriq widget set [--theme light|dark|auto] [--color '#xxxxxx'] [--position bottom-right|bottom-left] [--title '...'] [--subtitle '...'] [--greeting '...'] [--json-patch '{...}']",
       flags: [
         { name: "theme", type: "string" },
-        { name: "launcher", type: "string" },
+        { name: "color", type: "string" },
         { name: "primary-color", type: "string" },
         { name: "position", type: "string" },
+        { name: "title", type: "string" },
+        { name: "subtitle", type: "string" },
+        { name: "greeting", type: "string" },
         { name: "welcome-message", type: "string" },
         { name: "json-patch", type: "string" }
       ],
@@ -1487,16 +1614,28 @@ var widget = {
         let body = {};
         if (flags["json-patch"]) {
           try {
-            body = JSON.parse(flags["json-patch"]);
+            const parsed = JSON.parse(flags["json-patch"]);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error("not object");
+            }
+            body = parsed;
           } catch {
             throw new CliError("--json-patch must be valid JSON", "BAD_JSON", 1);
           }
         }
         if (flags["theme"]) body["theme"] = flags["theme"];
-        if (flags["launcher"]) body["launcher_style"] = flags["launcher"];
-        if (flags["primary-color"]) body["primary_color"] = flags["primary-color"];
+        const color = flags["color"] ?? flags["primary-color"];
+        if (color) body["color"] = color;
         if (flags["position"]) body["position"] = flags["position"];
-        if (flags["welcome-message"]) body["welcome_message"] = flags["welcome-message"];
+        const greeting = flags["greeting"] ?? flags["welcome-message"];
+        if (greeting) body["welcome_message"] = greeting;
+        if (flags["title"] || flags["subtitle"]) {
+          const existingLabels = body["labels_json"] && typeof body["labels_json"] === "object" && !Array.isArray(body["labels_json"]) ? body["labels_json"] : {};
+          const labels = { ...existingLabels };
+          if (flags["title"]) labels["chatHeadingTitle"] = flags["title"];
+          if (flags["subtitle"]) labels["chatHeadingSublabel"] = flags["subtitle"];
+          body["labels_json"] = labels;
+        }
         if (Object.keys(body).length === 0) throw new CliError("No fields to update", "NO_UPDATES", 1);
         const res = await client.patch(`/api/v1/projects/${pid}/widget/config`, body);
         emit(res.raw?.data ?? res.raw);
@@ -1568,11 +1707,108 @@ var integrations = {
       }
     },
     connect: {
-      summary: "Get the install URL for a provider (open in browser to complete OAuth)",
-      usage: "rogeriq integrations connect <provider>",
+      summary: "Connect an integration with config/credentials (or return OAuth install URL when no config flags are passed)",
+      usage: "rogeriq integrations connect <provider> [--config '<json>'] [--url ...] [--email ...] [--token ...] [--api-key ...] [--secret-key ...] [--publishable-key ...]",
+      flags: [
+        { name: "config", type: "string" },
+        { name: "url", type: "string" },
+        { name: "email", type: "string" },
+        { name: "token", type: "string" },
+        { name: "api-key", type: "string" },
+        { name: "secret-key", type: "string" },
+        { name: "publishable-key", type: "string" }
+      ],
       async run({ positional, flags }) {
         const [provider] = positional;
         if (!provider) throw new CliError("Usage: rogeriq integrations connect <provider>", "BAD_USAGE", 1);
+        const client = new ApiClient({ projectId: flags["project"] });
+        const pid = client.requireProject();
+        const hasConfigFlags = Boolean(
+          flags["config"] !== void 0 || flags["url"] || flags["email"] || flags["token"] || flags["api-key"] || flags["secret-key"] || flags["publishable-key"]
+        );
+        if (!hasConfigFlags) {
+          const res2 = await client.post(`/api/v1/projects/${pid}/integrations/${provider}/install-url`);
+          emit(res2.raw?.data ?? res2.raw);
+          return;
+        }
+        let payload = {};
+        if (flags["config"] !== void 0) {
+          try {
+            const parsed = JSON.parse(String(flags["config"]));
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error("not object");
+            }
+            payload = parsed;
+          } catch {
+            throw new CliError("--config must be a valid JSON object", "BAD_JSON", 1);
+          }
+        }
+        const normalizedProvider = provider.toLowerCase();
+        if (flags["url"]) {
+          const url = String(flags["url"]);
+          payload["url"] = url;
+          if (normalizedProvider === "medusa" && !("base_url" in payload) && !("baseUrl" in payload)) {
+            payload["base_url"] = url;
+          } else if (normalizedProvider === "shopify" && !("shop" in payload)) {
+            payload["shop"] = url;
+          } else if (normalizedProvider === "jira" && !("domain" in payload)) {
+            payload["domain"] = url;
+          }
+        }
+        if (flags["email"]) {
+          payload["email"] = String(flags["email"]);
+        }
+        if (flags["token"]) {
+          const token = String(flags["token"]);
+          if (normalizedProvider === "github" || normalizedProvider === "shopify") {
+            if (!("access_token" in payload) && !("accessToken" in payload)) {
+              payload["access_token"] = token;
+            }
+          } else if (normalizedProvider === "medusa" || normalizedProvider === "jira") {
+            if (!("api_token" in payload) && !("apiToken" in payload)) {
+              payload["api_token"] = token;
+            }
+          } else {
+            payload["token"] = token;
+          }
+        }
+        if (flags["api-key"]) {
+          const apiKey = String(flags["api-key"]);
+          payload["api_key"] = apiKey;
+          if (normalizedProvider === "medusa" && !("api_token" in payload) && !("apiToken" in payload)) {
+            payload["api_token"] = apiKey;
+          } else if (normalizedProvider === "shopify" && !("access_token" in payload) && !("accessToken" in payload)) {
+            payload["access_token"] = apiKey;
+          } else if (normalizedProvider === "github" && !("access_token" in payload) && !("accessToken" in payload)) {
+            payload["access_token"] = apiKey;
+          } else if (normalizedProvider === "jira" && !("api_token" in payload) && !("apiToken" in payload)) {
+            payload["api_token"] = apiKey;
+          } else if (normalizedProvider === "linear" && !("apiKey" in payload)) {
+            payload["apiKey"] = apiKey;
+          } else if (normalizedProvider === "blockchain" && !("etherscan_api_key" in payload) && !("etherscanApiKey" in payload)) {
+            payload["etherscan_api_key"] = apiKey;
+          }
+        }
+        if (flags["secret-key"]) {
+          const secretKey = String(flags["secret-key"]);
+          payload["secret_key"] = secretKey;
+          if (normalizedProvider === "stripe" && !("secretKey" in payload)) {
+            payload["secretKey"] = secretKey;
+          }
+        }
+        if (flags["publishable-key"]) {
+          payload["publishable_key"] = String(flags["publishable-key"]);
+        }
+        const res = await client.post(`/api/v1/projects/${pid}/integrations/${provider}/connect`, payload);
+        emit(res.raw?.data ?? res.raw);
+      }
+    },
+    "install-url": {
+      summary: "Get the browser OAuth install URL for a provider",
+      usage: "rogeriq integrations install-url <provider>",
+      async run({ positional, flags }) {
+        const [provider] = positional;
+        if (!provider) throw new CliError("Usage: rogeriq integrations install-url <provider>", "BAD_USAGE", 1);
         const client = new ApiClient({ projectId: flags["project"] });
         const pid = client.requireProject();
         const res = await client.post(`/api/v1/projects/${pid}/integrations/${provider}/install-url`);
@@ -1651,31 +1887,49 @@ var forms = {
       }
     },
     create: {
-      summary: "Create a form (pass schema as JSON or file)",
-      usage: "rogeriq forms create --name 'Contact us' --schema-file form.json",
+      summary: "Create a form (pass fields as JSON or file)",
+      usage: "rogeriq forms create --name 'Contact us' --fields '[...]' | --fields-file fields.json",
       flags: [
         { name: "name", type: "string" },
+        { name: "fields", type: "string" },
+        { name: "fields-file", type: "string" },
         { name: "schema", type: "string" },
         { name: "schema-file", type: "string" }
       ],
       async run({ flags }) {
         const name = flags["name"];
         if (!name) throw new CliError("--name required", "MISSING_NAME", 1);
-        let schema;
-        if (flags["schema-file"]) schema = JSON.parse(readFileSync3(flags["schema-file"], "utf8"));
-        else if (flags["schema"]) schema = JSON.parse(flags["schema"]);
-        else throw new CliError("--schema or --schema-file required", "MISSING_SCHEMA", 1);
+        const fileFlag = flags["fields-file"] ?? flags["schema-file"];
+        const rawFlag = flags["fields"] ?? flags["schema"];
+        let fields;
+        if (fileFlag) {
+          try {
+            fields = JSON.parse(readFileSync3(fileFlag, "utf8"));
+          } catch {
+            throw new CliError("--fields-file must contain valid JSON", "BAD_JSON", 1);
+          }
+        } else if (rawFlag !== void 0) {
+          try {
+            fields = JSON.parse(rawFlag);
+          } catch {
+            throw new CliError("--fields must be valid JSON", "BAD_JSON", 1);
+          }
+        } else {
+          throw new CliError("--fields or --fields-file required", "MISSING_FIELDS", 1);
+        }
         const client = new ApiClient({ projectId: flags["project"] });
         const pid = client.requireProject();
-        const res = await client.post(`/api/v1/projects/${pid}/forms`, { name, schema });
+        const res = await client.post(`/api/v1/projects/${pid}/forms`, { name, fields });
         emit(res.raw?.data ?? res.raw);
       }
     },
     update: {
       summary: "Update a form",
-      usage: "rogeriq forms update <id> [--name ...] [--schema-file ...]",
+      usage: "rogeriq forms update <id> [--name ...] [--fields '[...]'] [--fields-file fields.json]",
       flags: [
         { name: "name", type: "string" },
+        { name: "fields", type: "string" },
+        { name: "fields-file", type: "string" },
         { name: "schema", type: "string" },
         { name: "schema-file", type: "string" }
       ],
@@ -1684,8 +1938,21 @@ var forms = {
         if (!id) throw new CliError("Usage: rogeriq forms update <id>", "BAD_USAGE", 1);
         const body = {};
         if (flags["name"]) body["name"] = flags["name"];
-        if (flags["schema-file"]) body["schema"] = JSON.parse(readFileSync3(flags["schema-file"], "utf8"));
-        else if (flags["schema"]) body["schema"] = JSON.parse(flags["schema"]);
+        const fileFlag = flags["fields-file"] ?? flags["schema-file"];
+        const rawFlag = flags["fields"] ?? flags["schema"];
+        if (fileFlag) {
+          try {
+            body["fields"] = JSON.parse(readFileSync3(fileFlag, "utf8"));
+          } catch {
+            throw new CliError("--fields-file must contain valid JSON", "BAD_JSON", 1);
+          }
+        } else if (rawFlag !== void 0) {
+          try {
+            body["fields"] = JSON.parse(rawFlag);
+          } catch {
+            throw new CliError("--fields must be valid JSON", "BAD_JSON", 1);
+          }
+        }
         if (Object.keys(body).length === 0) throw new CliError("No updates provided", "NO_UPDATES", 1);
         const client = new ApiClient({ projectId: flags["project"] });
         const pid = client.requireProject();
@@ -1929,12 +2196,23 @@ var analytics = {
   subcommands: {
     overview: {
       summary: "Project analytics overview",
-      flags: [{ name: "period", type: "string" }],
+      usage: "rogeriq analytics overview [--days 30]",
+      flags: [
+        { name: "days", type: "string" },
+        { name: "period", type: "string" }
+      ],
       async run({ flags }) {
         const client = new ApiClient({ projectId: flags["project"] });
         const pid = client.requireProject();
-        const qs = flags["period"] ? `?period=${flags["period"]}` : "";
-        const res = await client.get(`/api/projects/${pid}/analytics/overview${qs}`);
+        const qs = new URLSearchParams();
+        if (flags["days"]) {
+          qs.set("days", String(flags["days"]));
+        } else if (flags["period"]) {
+          qs.set("period", String(flags["period"]));
+        } else {
+          qs.set("days", "30");
+        }
+        const res = await client.get(`/api/v1/projects/${pid}/analytics/overview?${qs}`);
         emit(res.raw?.data ?? res.raw);
       }
     },
@@ -1944,6 +2222,210 @@ var analytics = {
         const client = new ApiClient({ projectId: flags["project"] });
         const pid = client.requireProject();
         const res = await client.get(`/api/projects/${pid}/report-views`);
+        emit(res.raw?.data ?? res.raw);
+      }
+    }
+  }
+};
+
+// src/commands/drafts.ts
+var drafts = {
+  summary: "Manage AI-generated reply drafts on conversations",
+  subcommands: {
+    list: {
+      summary: "List pending AI drafts for a conversation",
+      usage: "rogeriq drafts list <conv-id>",
+      async run({ positional, flags }) {
+        const [convId] = positional;
+        if (!convId) throw new CliError("Usage: rogeriq drafts list <conv-id>", "BAD_USAGE", 1);
+        const client = new ApiClient({ projectId: flags["project"] });
+        const pid = client.requireProject();
+        const res = await client.get(`/api/v1/projects/${pid}/conversations/${convId}/drafts`);
+        emit(res.raw?.data ?? res.raw);
+      }
+    },
+    generate: {
+      summary: "Generate a new AI draft for a conversation",
+      usage: "rogeriq drafts generate <conv-id>",
+      async run({ positional, flags }) {
+        const [convId] = positional;
+        if (!convId) throw new CliError("Usage: rogeriq drafts generate <conv-id>", "BAD_USAGE", 1);
+        const client = new ApiClient({ projectId: flags["project"] });
+        const pid = client.requireProject();
+        const res = await client.post(`/api/v1/projects/${pid}/conversations/${convId}/drafts/generate`);
+        emit(res.raw?.data ?? res.raw);
+      }
+    },
+    approve: {
+      summary: "Approve and send an AI draft",
+      usage: "rogeriq drafts approve <conv-id> <draft-id> [--content '...']",
+      flags: [
+        { name: "content", type: "string" },
+        { name: "edited-content", type: "string" }
+      ],
+      async run({ positional, flags }) {
+        const [convId, draftId] = positional;
+        if (!convId || !draftId) {
+          throw new CliError("Usage: rogeriq drafts approve <conv-id> <draft-id>", "BAD_USAGE", 1);
+        }
+        const client = new ApiClient({ projectId: flags["project"] });
+        const pid = client.requireProject();
+        const editedContent = flags["edited-content"] ?? flags["content"];
+        const body = {};
+        if (editedContent !== void 0) body["edited_content"] = editedContent;
+        const res = await client.post(
+          `/api/v1/projects/${pid}/conversations/${convId}/drafts/${draftId}/approve`,
+          body
+        );
+        emit(res.raw?.data ?? res.raw);
+      }
+    },
+    discard: {
+      summary: "Discard a pending AI draft",
+      usage: "rogeriq drafts discard <conv-id> <draft-id>",
+      async run({ positional, flags }) {
+        const [convId, draftId] = positional;
+        if (!convId || !draftId) {
+          throw new CliError("Usage: rogeriq drafts discard <conv-id> <draft-id>", "BAD_USAGE", 1);
+        }
+        const client = new ApiClient({ projectId: flags["project"] });
+        const pid = client.requireProject();
+        const res = await client.post(
+          `/api/v1/projects/${pid}/conversations/${convId}/drafts/${draftId}/discard`
+        );
+        emit(res.raw?.data ?? res.raw);
+      }
+    }
+  }
+};
+
+// src/commands/memory.ts
+var memory = {
+  summary: "Manage project memory entries and customer memory notes",
+  subcommands: {
+    list: {
+      summary: "List project memory entries",
+      usage: "rogeriq memory list [--status active|pending|all]",
+      flags: [{ name: "status", type: "string" }],
+      async run({ flags }) {
+        const client = new ApiClient({ projectId: flags["project"] });
+        const pid = client.requireProject();
+        const qs = new URLSearchParams();
+        if (flags["status"]) qs.set("status", String(flags["status"]));
+        const suffix = qs.toString() ? `?${qs}` : "";
+        const res = await client.get(`/api/v1/projects/${pid}/memory${suffix}`);
+        emit(res.raw?.data ?? res.raw);
+      }
+    },
+    add: {
+      summary: "Add a project memory entry",
+      usage: "rogeriq memory add --title '...' --content '...' [--category ...]",
+      flags: [
+        { name: "title", type: "string" },
+        { name: "content", type: "string" },
+        { name: "category", type: "string" }
+      ],
+      async run({ flags }) {
+        const title = flags["title"];
+        const content = flags["content"];
+        if (!title) throw new CliError("--title is required", "MISSING_TITLE", 1);
+        if (!content) throw new CliError("--content is required", "MISSING_CONTENT", 1);
+        const client = new ApiClient({ projectId: flags["project"] });
+        const pid = client.requireProject();
+        const body = { title, content };
+        if (flags["category"]) body["category"] = flags["category"];
+        const res = await client.post(`/api/v1/projects/${pid}/memory`, body);
+        emit(res.raw?.data ?? res.raw);
+      }
+    },
+    delete: {
+      summary: "Delete a project memory entry",
+      usage: "rogeriq memory delete <memory-id>",
+      async run({ positional, flags }) {
+        const [memoryId] = positional;
+        if (!memoryId) throw new CliError("Usage: rogeriq memory delete <memory-id>", "BAD_USAGE", 1);
+        const client = new ApiClient({ projectId: flags["project"] });
+        const pid = client.requireProject();
+        await client.del(`/api/v1/projects/${pid}/memory/${memoryId}`);
+        emit({ ok: true, deleted: memoryId });
+      }
+    },
+    customer: {
+      summary: "Get customer memory for a contact",
+      usage: "rogeriq memory customer <contact-id>",
+      async run({ positional, flags }) {
+        const [contactId] = positional;
+        if (!contactId) throw new CliError("Usage: rogeriq memory customer <contact-id>", "BAD_USAGE", 1);
+        const client = new ApiClient({ projectId: flags["project"] });
+        const pid = client.requireProject();
+        const res = await client.get(`/api/v1/projects/${pid}/contacts/${contactId}/memory`);
+        emit(res.raw?.data ?? res.raw);
+      }
+    },
+    "add-note": {
+      summary: "Add a manual note to a contact's customer memory",
+      usage: "rogeriq memory add-note <contact-id> --note '...'",
+      flags: [{ name: "note", type: "string" }],
+      async run({ positional, flags }) {
+        const [contactId] = positional;
+        const note = flags["note"];
+        if (!contactId || !note) {
+          throw new CliError("Usage: rogeriq memory add-note <contact-id> --note '...'", "BAD_USAGE", 1);
+        }
+        const client = new ApiClient({ projectId: flags["project"] });
+        const pid = client.requireProject();
+        const res = await client.post(
+          `/api/v1/projects/${pid}/contacts/${contactId}/memory/notes`,
+          { note }
+        );
+        emit(res.raw?.data ?? res.raw);
+      }
+    }
+  }
+};
+
+// src/commands/approvals.ts
+var approvals = {
+  summary: "Review, approve, or reject pending AI action approvals",
+  subcommands: {
+    list: {
+      summary: "List action approvals",
+      usage: "rogeriq approvals list [--status pending|executed|rejected|all]",
+      flags: [{ name: "status", type: "string" }],
+      async run({ flags }) {
+        const client = new ApiClient({ projectId: flags["project"] });
+        const pid = client.requireProject();
+        const qs = new URLSearchParams();
+        if (flags["status"]) qs.set("status", String(flags["status"]));
+        const suffix = qs.toString() ? `?${qs}` : "";
+        const res = await client.get(`/api/v1/projects/${pid}/approvals${suffix}`);
+        emit(res.raw?.data ?? res.raw);
+      }
+    },
+    approve: {
+      summary: "Approve and execute a pending action",
+      usage: "rogeriq approvals approve <action-id>",
+      async run({ positional, flags }) {
+        const [actionId] = positional;
+        if (!actionId) throw new CliError("Usage: rogeriq approvals approve <action-id>", "BAD_USAGE", 1);
+        const client = new ApiClient({ projectId: flags["project"] });
+        const pid = client.requireProject();
+        const res = await client.post(`/api/v1/projects/${pid}/approvals/${actionId}/approve`);
+        emit(res.raw?.data ?? res.raw);
+      }
+    },
+    reject: {
+      summary: "Reject a pending action",
+      usage: "rogeriq approvals reject <action-id> [--reason '...']",
+      flags: [{ name: "reason", type: "string" }],
+      async run({ positional, flags }) {
+        const [actionId] = positional;
+        if (!actionId) throw new CliError("Usage: rogeriq approvals reject <action-id> [--reason '...']", "BAD_USAGE", 1);
+        const client = new ApiClient({ projectId: flags["project"] });
+        const pid = client.requireProject();
+        const body = {};
+        if (flags["reason"]) body["reason"] = flags["reason"];
+        const res = await client.post(`/api/v1/projects/${pid}/approvals/${actionId}/reject`, body);
         emit(res.raw?.data ?? res.raw);
       }
     }
@@ -1976,14 +2458,38 @@ var status = {
 };
 
 // src/commands/mcp.ts
-var tools = [
+var MCP_PROTOCOL_VERSION = "2025-06-18";
+var MCP_SERVER_VERSION = "1.0.0";
+var REMOTE_MCP_URL = "https://api.rogeriq.com/mcp";
+var READ_ONLY = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true
+};
+var WRITE_NON_IDEMPOTENT = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false
+};
+var WRITE_IDEMPOTENT = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true
+};
+var DESTRUCTIVE_IDEMPOTENT = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: true
+};
+var mcpTools = [
   {
     name: "list_conversations",
     description: "List support conversations (tickets) for the current project. Filter by status, priority, channel, contact, or free-text query.",
+    annotations: READ_ONLY,
     inputSchema: {
       type: "object",
       properties: {
-        status: { type: "string", enum: ["open", "snoozed", "resolved", "closed"] },
+        status: { type: "string", enum: ["open", "pending", "snoozed", "resolved", "closed", "spam"] },
         priority: { type: "string", enum: ["low", "normal", "high", "urgent"] },
         channel: { type: "string" },
         contact_id: { type: "string" },
@@ -2005,6 +2511,7 @@ var tools = [
   {
     name: "get_conversation",
     description: "Fetch a single conversation with its recent messages.",
+    annotations: READ_ONLY,
     inputSchema: {
       type: "object",
       properties: { id: { type: "string" } },
@@ -2019,6 +2526,7 @@ var tools = [
   {
     name: "reply_to_conversation",
     description: "Send a reply message on a conversation. Set is_internal=true for an internal note that the customer cannot see.",
+    annotations: WRITE_NON_IDEMPOTENT,
     inputSchema: {
       type: "object",
       properties: {
@@ -2040,11 +2548,12 @@ var tools = [
   {
     name: "update_conversation",
     description: "Update a conversation's status, priority, assignee, or tags.",
+    annotations: WRITE_IDEMPOTENT,
     inputSchema: {
       type: "object",
       properties: {
         id: { type: "string" },
-        status: { type: "string", enum: ["open", "snoozed", "resolved", "closed"] },
+        status: { type: "string", enum: ["open", "pending", "snoozed", "resolved", "closed"] },
         priority: { type: "string", enum: ["low", "normal", "high", "urgent"] },
         assigned_to: { type: "string", description: "User ID to assign the conversation to" },
         tags: { type: "array", items: { type: "string" } },
@@ -2062,6 +2571,7 @@ var tools = [
   {
     name: "list_contacts",
     description: "List contacts (customers) for the current project.",
+    annotations: READ_ONLY,
     inputSchema: {
       type: "object",
       properties: {
@@ -2085,6 +2595,7 @@ var tools = [
   {
     name: "upsert_contact",
     description: "Create or update a contact, keyed by email or external_id.",
+    annotations: WRITE_IDEMPOTENT,
     inputSchema: {
       type: "object",
       properties: {
@@ -2105,6 +2616,7 @@ var tools = [
   {
     name: "search_knowledge_base",
     description: "Search the project's knowledge base for relevant articles.",
+    annotations: READ_ONLY,
     inputSchema: {
       type: "object",
       properties: { q: { type: "string" } },
@@ -2119,6 +2631,7 @@ var tools = [
   {
     name: "list_kb_articles",
     description: "List knowledge base articles.",
+    annotations: READ_ONLY,
     inputSchema: { type: "object", properties: {} },
     async call(client) {
       const pid = client.requireProject();
@@ -2129,25 +2642,37 @@ var tools = [
   {
     name: "create_kb_article",
     description: "Add a new article to the knowledge base.",
+    annotations: WRITE_NON_IDEMPOTENT,
     inputSchema: {
       type: "object",
       properties: {
         title: { type: "string" },
         content: { type: "string", description: "Markdown body" },
-        category_id: { type: "string" },
+        category: { type: "string", description: "Article category name" },
         status: { type: "string", enum: ["draft", "published"] }
       },
       required: ["title", "content"]
     },
     async call(client, args) {
       const pid = client.requireProject();
-      const res = await client.post(`/api/v1/projects/${pid}/kb/articles`, args);
+      const body = {
+        title: args["title"],
+        content: args["content"]
+      };
+      const category = args["category"] ?? args["category_id"];
+      if (category !== void 0 && category !== null && String(category) !== "") {
+        body["category"] = String(category);
+      }
+      if (args["status"] !== void 0) body["status"] = args["status"];
+      if (args["is_public"] !== void 0) body["is_public"] = args["is_public"];
+      const res = await client.post(`/api/v1/projects/${pid}/kb/articles`, body);
       return res.raw;
     }
   },
   {
     name: "agent_respond",
     description: "Ask the AI agent to draft and send a response on a conversation.",
+    annotations: WRITE_NON_IDEMPOTENT,
     inputSchema: {
       type: "object",
       properties: { conversation_id: { type: "string" } },
@@ -2160,8 +2685,251 @@ var tools = [
     }
   },
   {
+    name: "list_drafts",
+    description: "List pending AI-generated drafts for a conversation.",
+    annotations: READ_ONLY,
+    inputSchema: {
+      type: "object",
+      properties: { conversation_id: { type: "string" } },
+      required: ["conversation_id"]
+    },
+    async call(client, args) {
+      const pid = client.requireProject();
+      const res = await client.get(
+        `/api/v1/projects/${pid}/conversations/${args["conversation_id"]}/drafts`
+      );
+      return res.raw;
+    }
+  },
+  {
+    name: "generate_draft",
+    description: "Generate a new AI reply draft for a conversation without sending it.",
+    annotations: WRITE_NON_IDEMPOTENT,
+    inputSchema: {
+      type: "object",
+      properties: { conversation_id: { type: "string" } },
+      required: ["conversation_id"]
+    },
+    async call(client, args) {
+      const pid = client.requireProject();
+      const res = await client.post(
+        `/api/v1/projects/${pid}/conversations/${args["conversation_id"]}/drafts/generate`
+      );
+      return res.raw;
+    }
+  },
+  {
+    name: "approve_draft",
+    description: "Approve and send a pending AI draft on a conversation.",
+    annotations: WRITE_NON_IDEMPOTENT,
+    inputSchema: {
+      type: "object",
+      properties: {
+        conversation_id: { type: "string" },
+        draft_id: { type: "string" },
+        edited_content: { type: "string", description: "Optional edited reply text to send instead" }
+      },
+      required: ["conversation_id", "draft_id"]
+    },
+    async call(client, args) {
+      const pid = client.requireProject();
+      const body = {};
+      if (args["edited_content"] !== void 0) body["edited_content"] = args["edited_content"];
+      const res = await client.post(
+        `/api/v1/projects/${pid}/conversations/${args["conversation_id"]}/drafts/${args["draft_id"]}/approve`,
+        body
+      );
+      return res.raw;
+    }
+  },
+  {
+    name: "discard_draft",
+    description: "Discard a pending AI draft on a conversation.",
+    annotations: DESTRUCTIVE_IDEMPOTENT,
+    inputSchema: {
+      type: "object",
+      properties: {
+        conversation_id: { type: "string" },
+        draft_id: { type: "string" }
+      },
+      required: ["conversation_id", "draft_id"]
+    },
+    async call(client, args) {
+      const pid = client.requireProject();
+      const res = await client.post(
+        `/api/v1/projects/${pid}/conversations/${args["conversation_id"]}/drafts/${args["draft_id"]}/discard`
+      );
+      return res.raw;
+    }
+  },
+  {
+    name: "list_project_memory",
+    description: "List project memory entries that guide the AI agent.",
+    annotations: READ_ONLY,
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: { type: "string", enum: ["active", "pending", "all"] }
+      }
+    },
+    async call(client, args) {
+      const pid = client.requireProject();
+      const qs = new URLSearchParams();
+      if (args["status"] !== void 0 && args["status"] !== null) {
+        qs.set("status", String(args["status"]));
+      }
+      const suffix = qs.toString() ? `?${qs}` : "";
+      const res = await client.get(`/api/v1/projects/${pid}/memory${suffix}`);
+      return res.raw;
+    }
+  },
+  {
+    name: "add_project_memory",
+    description: "Add a new project memory entry for the AI agent.",
+    annotations: WRITE_NON_IDEMPOTENT,
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        content: { type: "string" },
+        category: { type: "string" }
+      },
+      required: ["title", "content"]
+    },
+    async call(client, args) {
+      const pid = client.requireProject();
+      const body = {
+        title: args["title"],
+        content: args["content"]
+      };
+      if (args["category"] !== void 0) body["category"] = args["category"];
+      const res = await client.post(`/api/v1/projects/${pid}/memory`, body);
+      return res.raw;
+    }
+  },
+  {
+    name: "get_customer_memory",
+    description: "Retrieve customer memory (preferences, context, notes) for a contact.",
+    annotations: READ_ONLY,
+    inputSchema: {
+      type: "object",
+      properties: { contact_id: { type: "string" } },
+      required: ["contact_id"]
+    },
+    async call(client, args) {
+      const pid = client.requireProject();
+      const res = await client.get(
+        `/api/v1/projects/${pid}/contacts/${args["contact_id"]}/memory`
+      );
+      return res.raw;
+    }
+  },
+  {
+    name: "list_approvals",
+    description: "List pending or historical AI action approvals (refunds, credits, custom actions).",
+    annotations: READ_ONLY,
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: { type: "string", enum: ["pending", "executed", "rejected", "all"] }
+      }
+    },
+    async call(client, args) {
+      const pid = client.requireProject();
+      const qs = new URLSearchParams();
+      if (args["status"] !== void 0 && args["status"] !== null) {
+        qs.set("status", String(args["status"]));
+      }
+      const suffix = qs.toString() ? `?${qs}` : "";
+      const res = await client.get(`/api/v1/projects/${pid}/approvals${suffix}`);
+      return res.raw;
+    }
+  },
+  {
+    name: "approve_action",
+    description: "Approve and execute a pending AI action.",
+    annotations: WRITE_NON_IDEMPOTENT,
+    inputSchema: {
+      type: "object",
+      properties: { action_id: { type: "string" } },
+      required: ["action_id"]
+    },
+    async call(client, args) {
+      const pid = client.requireProject();
+      const res = await client.post(
+        `/api/v1/projects/${pid}/approvals/${args["action_id"]}/approve`
+      );
+      return res.raw;
+    }
+  },
+  {
+    name: "reject_action",
+    description: "Reject a pending AI action with an optional reason.",
+    annotations: DESTRUCTIVE_IDEMPOTENT,
+    inputSchema: {
+      type: "object",
+      properties: {
+        action_id: { type: "string" },
+        reason: { type: "string" }
+      },
+      required: ["action_id"]
+    },
+    async call(client, args) {
+      const pid = client.requireProject();
+      const body = {};
+      if (args["reason"] !== void 0) body["reason"] = args["reason"];
+      const res = await client.post(
+        `/api/v1/projects/${pid}/approvals/${args["action_id"]}/reject`,
+        body
+      );
+      return res.raw;
+    }
+  },
+  {
+    name: "get_analytics_overview",
+    description: "Get project analytics overview metrics over the last N days.",
+    annotations: READ_ONLY,
+    inputSchema: {
+      type: "object",
+      properties: {
+        days: { type: "number", default: 30, description: "Lookback window in days (default: 30)" }
+      }
+    },
+    async call(client, args) {
+      const pid = client.requireProject();
+      const days = args["days"] !== void 0 && args["days"] !== null ? Number(args["days"]) : 30;
+      const res = await client.get(
+        `/api/v1/projects/${pid}/analytics/overview?days=${encodeURIComponent(String(days))}`
+      );
+      return res.raw;
+    }
+  },
+  {
+    name: "list_forms",
+    description: "List public-facing intake forms for the current project.",
+    annotations: READ_ONLY,
+    inputSchema: { type: "object", properties: {} },
+    async call(client) {
+      const pid = client.requireProject();
+      const res = await client.get(`/api/v1/projects/${pid}/forms`);
+      return res.raw;
+    }
+  },
+  {
+    name: "list_beacons",
+    description: "List floating help beacons for the current project.",
+    annotations: READ_ONLY,
+    inputSchema: { type: "object", properties: {} },
+    async call(client) {
+      const pid = client.requireProject();
+      const res = await client.get(`/api/v1/projects/${pid}/beacons`);
+      return res.raw;
+    }
+  },
+  {
     name: "list_projects",
     description: "List projects in the current org.",
+    annotations: READ_ONLY,
     inputSchema: { type: "object", properties: {} },
     async call(client) {
       const orgId = client.requireOrg();
@@ -2172,6 +2940,7 @@ var tools = [
   {
     name: "create_project",
     description: "Create a new project in the current org.",
+    annotations: WRITE_NON_IDEMPOTENT,
     inputSchema: {
       type: "object",
       properties: {
@@ -2189,6 +2958,7 @@ var tools = [
   {
     name: "get_widget_config",
     description: "Get the current chat widget configuration for the project.",
+    annotations: READ_ONLY,
     inputSchema: { type: "object", properties: {} },
     async call(client) {
       const pid = client.requireProject();
@@ -2198,26 +2968,49 @@ var tools = [
   },
   {
     name: "update_widget_config",
-    description: "Patch the widget configuration (theme, launcher, primary color, etc).",
+    description: "Patch the widget configuration (theme, color, position, greeting, title, subtitle).",
+    annotations: WRITE_IDEMPOTENT,
     inputSchema: {
       type: "object",
       properties: {
-        theme: { type: "string" },
-        launcher_style: { type: "string" },
-        primary_color: { type: "string" },
-        position: { type: "string" },
-        welcome_message: { type: "string" }
+        theme: { type: "string", enum: ["light", "dark", "auto"] },
+        color: { type: "string", description: "Hex brand color, e.g. #F26B3A" },
+        position: { type: "string", enum: ["bottom-right", "bottom-left"] },
+        greeting: { type: "string", description: "Welcome greeting message" },
+        welcome_message: { type: "string", description: "Alias for greeting" },
+        title: { type: "string", description: "Widget header title" },
+        subtitle: { type: "string", description: "Widget header subtitle" }
       }
     },
     async call(client, args) {
       const pid = client.requireProject();
-      const res = await client.patch(`/api/v1/projects/${pid}/widget/config`, args);
+      const body = {};
+      if (args["theme"] !== void 0) body["theme"] = args["theme"];
+      const color = args["color"] ?? args["primary_color"];
+      if (color !== void 0) body["color"] = color;
+      if (args["position"] !== void 0) body["position"] = args["position"];
+      const greeting = args["greeting"] ?? args["welcome_message"];
+      if (greeting !== void 0) body["welcome_message"] = greeting;
+      if (args["title"] !== void 0 || args["subtitle"] !== void 0) {
+        const existingLabels = args["labels_json"] && typeof args["labels_json"] === "object" && !Array.isArray(args["labels_json"]) ? args["labels_json"] : {};
+        const labels = { ...existingLabels };
+        if (args["title"] !== void 0) labels["chatHeadingTitle"] = args["title"];
+        if (args["subtitle"] !== void 0) labels["chatHeadingSublabel"] = args["subtitle"];
+        body["labels_json"] = labels;
+      } else if (args["labels_json"] !== void 0) {
+        body["labels_json"] = args["labels_json"];
+      }
+      for (const passthrough of ["enabled", "show_branding", "show_kb_search", "locale", "mode"]) {
+        if (args[passthrough] !== void 0) body[passthrough] = args[passthrough];
+      }
+      const res = await client.patch(`/api/v1/projects/${pid}/widget/config`, body);
       return res.raw;
     }
   },
   {
     name: "list_integrations",
-    description: "List integrations (Slack, Shopify, Stripe, Linear, GitHub, Discord) connected to the project.",
+    description: "List integrations (Slack, Shopify, Stripe, Linear, GitHub, Discord, Medusa) connected to the project.",
+    annotations: READ_ONLY,
     inputSchema: { type: "object", properties: {} },
     async call(client) {
       const pid = client.requireProject();
@@ -2228,6 +3021,7 @@ var tools = [
   {
     name: "browse_integration_catalog",
     description: "Browse all available integrations with install state. Optional category/status/query filters.",
+    annotations: READ_ONLY,
     inputSchema: {
       type: "object",
       properties: {
@@ -2250,6 +3044,7 @@ var tools = [
   {
     name: "get_integration_install_url",
     description: "Return a browser URL the user should open to install or reconnect an integration.",
+    annotations: WRITE_NON_IDEMPOTENT,
     inputSchema: {
       type: "object",
       properties: { provider: { type: "string", description: "e.g. slack, github, shopify" } },
@@ -2264,6 +3059,7 @@ var tools = [
   {
     name: "disconnect_integration",
     description: "Disconnect an integration (status=disconnected, sidebar hidden).",
+    annotations: DESTRUCTIVE_IDEMPOTENT,
     inputSchema: {
       type: "object",
       properties: { provider: { type: "string" } },
@@ -2278,6 +3074,7 @@ var tools = [
   {
     name: "list_webhooks",
     description: "List outbound webhooks for the project.",
+    annotations: READ_ONLY,
     inputSchema: { type: "object", properties: {} },
     async call(client) {
       const pid = client.requireProject();
@@ -2288,6 +3085,7 @@ var tools = [
   {
     name: "create_webhook",
     description: "Subscribe a URL to webhook events. Events can use wildcards like conversation.*",
+    annotations: WRITE_NON_IDEMPOTENT,
     inputSchema: {
       type: "object",
       properties: {
@@ -2303,59 +3101,111 @@ var tools = [
     }
   }
 ];
+function buildRemoteMcpConfig(opts = {}) {
+  const headers = {
+    Authorization: "Bearer YOUR_RIQ_API_KEY"
+  };
+  if (opts.projectId) {
+    headers["X-Project-Id"] = opts.projectId;
+  }
+  return {
+    endpoint: REMOTE_MCP_URL,
+    transport: "streamable-http",
+    protocolVersion: MCP_PROTOCOL_VERSION,
+    claude_code: {
+      cli: `claude mcp add --transport http rogeriq ${REMOTE_MCP_URL} --header "Authorization: Bearer YOUR_RIQ_API_KEY"`,
+      mcpServers: {
+        rogeriq: {
+          type: "http",
+          url: REMOTE_MCP_URL,
+          headers
+        }
+      }
+    },
+    claude_desktop: {
+      mcpServers: {
+        rogeriq: {
+          url: REMOTE_MCP_URL,
+          headers
+        }
+      }
+    },
+    cursor: {
+      mcpServers: {
+        rogeriq: {
+          url: REMOTE_MCP_URL,
+          headers
+        }
+      }
+    }
+  };
+}
 var mcp = {
-  summary: "Run an MCP server (stdio) so Claude / agents can call the API directly",
+  summary: "Run local stdio MCP server or print hosted remote MCP client config",
   subcommands: {
     _default: {
-      summary: "Start MCP stdio server (use from Claude Desktop / Claude Code)",
-      async run() {
+      summary: "Start MCP stdio server (pass --remote to print hosted Streamable HTTP config)",
+      usage: "rogeriq mcp [--remote]",
+      flags: [{ name: "remote", type: "boolean" }],
+      async run({ flags }) {
+        if (flags["remote"] === true) {
+          const config2 = buildRemoteMcpConfig({
+            projectId: flags["project"]
+          });
+          process.stdout.write(JSON.stringify(config2, null, 2) + "\n");
+          return;
+        }
         await runMcpServer();
       }
     },
+    config: {
+      summary: "Print JSON snippets for connecting Claude Code / Claude Desktop / Cursor to hosted remote MCP",
+      usage: "rogeriq mcp config [--project <id>]",
+      run({ flags }) {
+        const config2 = buildRemoteMcpConfig({
+          projectId: flags["project"]
+        });
+        process.stdout.write(JSON.stringify(config2, null, 2) + "\n");
+      }
+    },
     "list-tools": {
-      summary: "Print the list of MCP tools (for inspection / docs)",
+      summary: "Print the list of MCP tools with schemas and annotations",
       run() {
-        const list = tools.map((t) => ({
+        const list = mcpTools.map((t) => ({
           name: t.name,
           description: t.description,
-          inputSchema: t.inputSchema
+          inputSchema: t.inputSchema,
+          annotations: t.annotations
         }));
         process.stdout.write(JSON.stringify(list, null, 2) + "\n");
       }
     }
   }
 };
-async function runMcpServer() {
-  let client;
-  try {
-    client = new ApiClient();
-  } catch (e) {
-    logInfo(`MCP: ApiClient init failed: ${e instanceof Error ? e.message : String(e)}`);
-  }
-  process.stdin.setEncoding("utf8");
-  let buffer = "";
-  const handle = async (req) => {
+function createMcpRequestHandler(client) {
+  return async (req) => {
     switch (req.method) {
       case "initialize":
         return {
-          protocolVersion: "2024-11-05",
+          protocolVersion: MCP_PROTOCOL_VERSION,
           capabilities: { tools: {} },
-          serverInfo: { name: "rogeriq", version: "0.3.0" }
+          serverInfo: { name: "rogeriq", version: MCP_SERVER_VERSION }
         };
       case "notifications/initialized":
         return void 0;
       case "tools/list":
         return {
-          tools: tools.map((t) => ({
+          tools: mcpTools.map((t) => ({
             name: t.name,
             description: t.description,
-            inputSchema: t.inputSchema
+            inputSchema: t.inputSchema,
+            annotations: t.annotations
           }))
         };
       case "tools/call": {
         const name = req.params?.["name"] ?? "";
         const args = req.params?.["arguments"] ?? {};
-        const tool = tools.find((t) => t.name === name);
+        const tool = mcpTools.find((t) => t.name === name);
         if (!tool) {
           return {
             content: [{ type: "text", text: `Unknown tool: ${name}` }],
@@ -2387,6 +3237,54 @@ async function runMcpServer() {
         throw rpcError(-32601, `Method not found: ${req.method}`);
     }
   };
+}
+async function processMcpLine(line, handle, writeResponse = respond) {
+  let req;
+  try {
+    const parsed = JSON.parse(line);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      writeResponse({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid Request" }
+      });
+      return;
+    }
+    req = parsed;
+  } catch {
+    writeResponse({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32700, message: "Parse error" }
+    });
+    return;
+  }
+  try {
+    const result = await handle(req);
+    if (req.id !== void 0 && req.id !== null && result !== void 0) {
+      writeResponse({ jsonrpc: "2.0", id: req.id, result });
+    }
+  } catch (e) {
+    const err = e;
+    if (req.id !== void 0 && req.id !== null) {
+      writeResponse({
+        jsonrpc: "2.0",
+        id: req.id,
+        error: { code: err.code ?? -32603, message: err.message ?? "Internal error" }
+      });
+    }
+  }
+}
+async function runMcpServer() {
+  let client;
+  try {
+    client = new ApiClient();
+  } catch (e) {
+    logInfo(`MCP: ApiClient init failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  process.stdin.setEncoding("utf8");
+  let buffer = "";
+  const handle = createMcpRequestHandler(client);
   process.stdin.on("data", (chunk) => {
     buffer += chunk;
     let idx;
@@ -2394,35 +3292,12 @@ async function runMcpServer() {
       const line = buffer.slice(0, idx).trim();
       buffer = buffer.slice(idx + 1);
       if (!line) continue;
-      void processLine(line, handle);
+      void processMcpLine(line, handle);
     }
   });
   process.stdin.on("end", () => process.exit(0));
   await new Promise(() => {
   });
-}
-async function processLine(line, handle) {
-  let req;
-  try {
-    req = JSON.parse(line);
-  } catch {
-    return;
-  }
-  try {
-    const result = await handle(req);
-    if (req.id !== void 0 && req.id !== null && result !== void 0) {
-      respond({ jsonrpc: "2.0", id: req.id, result });
-    }
-  } catch (e) {
-    const err = e;
-    if (req.id !== void 0 && req.id !== null) {
-      respond({
-        jsonrpc: "2.0",
-        id: req.id,
-        error: { code: err.code ?? -32603, message: err.message ?? "Internal error" }
-      });
-    }
-  }
 }
 function respond(msg) {
   process.stdout.write(JSON.stringify(msg) + "\n");
@@ -2444,6 +3319,9 @@ var commands = {
   messages,
   contacts,
   agent,
+  drafts,
+  memory,
+  approvals,
   kb,
   widget,
   integrations,
@@ -2463,28 +3341,41 @@ var GLOBAL_FLAGS = [
   { name: "version", alias: "v", type: "boolean" },
   { name: "project", type: "string" }
 ];
-var VERSION = "0.3.0";
+var VERSION = "1.0.0";
+var GLOBAL_VALUE_FLAGS = /* @__PURE__ */ new Set(["--project"]);
+function findFirstPositionalIndex(tokens) {
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok === "--") return -1;
+    if (GLOBAL_VALUE_FLAGS.has(tok)) {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("-")) continue;
+    return i;
+  }
+  return -1;
+}
 async function main() {
   const argv = process.argv.slice(2);
-  const { positional, flags } = parseArgs(argv, GLOBAL_FLAGS);
+  const groupIdx = findFirstPositionalIndex(argv);
+  const leadingTokens = groupIdx >= 0 ? argv.slice(0, groupIdx) : argv;
+  const topParsed = parseArgs(leadingTokens, GLOBAL_FLAGS);
   setOutputOpts({
-    json: flagBool(flags, "json"),
-    quiet: flagBool(flags, "quiet")
+    json: flagBool(topParsed.flags, "json"),
+    quiet: flagBool(topParsed.flags, "quiet")
   });
-  if (flagBool(flags, "version")) {
+  if (flagBool(topParsed.flags, "version") && groupIdx < 0) {
     process.stdout.write(`rogeriq ${VERSION}
 `);
     return;
   }
-  if (positional.length === 0) {
+  if (groupIdx < 0) {
     printRootHelp();
     return;
   }
-  const [groupName, ...rest] = positional;
-  if (!groupName) {
-    printRootHelp();
-    process.exit(1);
-  }
+  const groupName = argv[groupIdx];
+  const afterGroup = argv.slice(groupIdx + 1);
   const group = commands[groupName];
   if (!group) {
     process.stderr.write(`Unknown command: ${groupName}
@@ -2492,21 +3383,29 @@ async function main() {
     printRootHelp();
     process.exit(1);
   }
-  const [subName, ...subArgs] = rest;
-  const cmd = subName && group.subcommands[subName] || group.subcommands["_default"];
+  const subIdx = findFirstPositionalIndex(afterGroup);
+  const candidateSub = subIdx >= 0 ? afterGroup[subIdx] : void 0;
+  const matchedSub = candidateSub && candidateSub !== "_default" && group.subcommands[candidateSub] ? candidateSub : void 0;
+  const cmd = (matchedSub ? group.subcommands[matchedSub] : void 0) || group.subcommands["_default"];
   if (!cmd) {
+    const wantsHelp = flagBool(topParsed.flags, "help") || afterGroup.includes("--help") || afterGroup.includes("-h");
     printGroupHelp(groupName, group);
-    process.exit(1);
+    if (!wantsHelp) process.exit(1);
+    return;
   }
-  const cmdArgsRaw = subName && group.subcommands[subName] ? subArgs : rest;
+  const cmdArgsRaw = matchedSub ? [...afterGroup.slice(0, subIdx), ...afterGroup.slice(subIdx + 1)] : afterGroup;
   const cmdParsed = parseArgs(cmdArgsRaw, [...GLOBAL_FLAGS, ...cmd.flags ?? []]);
-  const project = flagString(cmdParsed.flags, "project") ?? flagString(flags, "project");
+  const project = flagString(cmdParsed.flags, "project") ?? flagString(topParsed.flags, "project");
   if (project) cmdParsed.flags["project"] = project;
-  if (flagBool(flags, "help")) cmdParsed.flags["help"] = true;
-  if (flagBool(flags, "json")) cmdParsed.flags["json"] = true;
-  if (flagBool(flags, "quiet")) cmdParsed.flags["quiet"] = true;
+  if (flagBool(topParsed.flags, "help")) cmdParsed.flags["help"] = true;
+  if (flagBool(topParsed.flags, "json")) cmdParsed.flags["json"] = true;
+  if (flagBool(topParsed.flags, "quiet")) cmdParsed.flags["quiet"] = true;
+  setOutputOpts({
+    json: flagBool(cmdParsed.flags, "json"),
+    quiet: flagBool(cmdParsed.flags, "quiet")
+  });
   if (flagBool(cmdParsed.flags, "help")) {
-    printCommandHelp(groupName, subName ?? "", cmd);
+    printCommandHelp(groupName, matchedSub ?? "", cmd);
     return;
   }
   try {
@@ -2549,7 +3448,7 @@ function printRootHelp() {
     "  rogeriq auth login --api-key riq_xxx",
     "  RIQ_API_KEY=riq_xxx rogeriq conversations list",
     "",
-    "AI agents: see AGENTS.md or run `rogeriq mcp` for an MCP server."
+    "AI agents: see AGENTS.md, run `rogeriq mcp` (stdio), or `rogeriq mcp --remote` (hosted HTTP)."
   );
   process.stdout.write(lines.join("\n") + "\n");
 }
@@ -2562,7 +3461,8 @@ function printGroupHelp(name, group) {
   process.stdout.write(lines.join("\n") + "\n");
 }
 function printCommandHelp(group, sub, cmd) {
-  const lines = [`rogeriq ${group} ${sub} \u2014 ${cmd.summary ?? ""}`];
+  const heading = sub ? `rogeriq ${group} ${sub}` : `rogeriq ${group}`;
+  const lines = [`${heading} \u2014 ${cmd.summary ?? ""}`];
   if (cmd.usage) lines.push("", `Usage: ${cmd.usage}`);
   if (cmd.flags?.length) {
     lines.push("", "Flags:");

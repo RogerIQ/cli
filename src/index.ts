@@ -11,36 +11,50 @@ const GLOBAL_FLAGS: FlagSpec[] = [
   { name: "project", type: "string" },
 ];
 
-const VERSION = "0.3.0";
+const VERSION = "1.0.0";
+
+const GLOBAL_VALUE_FLAGS = new Set(["--project"]);
+
+function findFirstPositionalIndex(tokens: string[]): number {
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok === "--") return -1;
+    if (GLOBAL_VALUE_FLAGS.has(tok)) {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("-")) continue;
+    return i;
+  }
+  return -1;
+}
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
 
-  // Split global flags from subcommand args. Subcommand may have its own flags.
-  const { positional, flags } = parseArgs(argv, GLOBAL_FLAGS);
+  // Locate the top-level command group from raw argv without consuming subcommand flags.
+  const groupIdx = findFirstPositionalIndex(argv);
+  const leadingTokens = groupIdx >= 0 ? argv.slice(0, groupIdx) : argv;
+  const topParsed = parseArgs(leadingTokens, GLOBAL_FLAGS);
 
   setOutputOpts({
-    json: flagBool(flags, "json"),
-    quiet: flagBool(flags, "quiet"),
+    json: flagBool(topParsed.flags, "json"),
+    quiet: flagBool(topParsed.flags, "quiet"),
   });
 
-  if (flagBool(flags, "version")) {
+  if (flagBool(topParsed.flags, "version") && groupIdx < 0) {
     process.stdout.write(`rogeriq ${VERSION}\n`);
     return;
   }
 
-  if (positional.length === 0) {
+  if (groupIdx < 0) {
     printRootHelp();
     return;
   }
-  // --help with no command also prints root help.
-  // --help WITH a command falls through to per-command help below.
 
-  const [groupName, ...rest] = positional;
-  if (!groupName) {
-    printRootHelp();
-    process.exit(1);
-  }
+  const groupName = argv[groupIdx]!;
+  const afterGroup = argv.slice(groupIdx + 1);
+
   const group = commands[groupName as keyof typeof commands];
   if (!group) {
     process.stderr.write(`Unknown command: ${groupName}\n`);
@@ -48,30 +62,48 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  // Resolve subcommand
-  const [subName, ...subArgs] = rest;
+  // Resolve subcommand from raw tokens after groupName so subcommand flags are preserved verbatim.
+  const subIdx = findFirstPositionalIndex(afterGroup);
+  const candidateSub = subIdx >= 0 ? afterGroup[subIdx] : undefined;
+  const matchedSub =
+    candidateSub && candidateSub !== "_default" && group.subcommands[candidateSub]
+      ? candidateSub
+      : undefined;
+
   const cmd: Command | undefined =
-    (subName && group.subcommands[subName]) ||
+    (matchedSub ? group.subcommands[matchedSub] : undefined) ||
     group.subcommands["_default"];
+
   if (!cmd) {
+    const wantsHelp =
+      flagBool(topParsed.flags, "help") ||
+      afterGroup.includes("--help") ||
+      afterGroup.includes("-h");
     printGroupHelp(groupName, group);
-    process.exit(1);
+    if (!wantsHelp) process.exit(1);
+    return;
   }
 
-  // Re-parse with cmd-specific flags from the leftover args
-  const cmdArgsRaw = subName && group.subcommands[subName] ? subArgs : rest;
+  const cmdArgsRaw = matchedSub
+    ? [...afterGroup.slice(0, subIdx), ...afterGroup.slice(subIdx + 1)]
+    : afterGroup;
+
   const cmdParsed = parseArgs(cmdArgsRaw, [...GLOBAL_FLAGS, ...(cmd.flags ?? [])]);
 
-  // Merge project flag if set globally but not in cmd parse
-  const project = flagString(cmdParsed.flags, "project") ?? flagString(flags, "project");
+  // Merge leading global flags with command-level global flags.
+  const project = flagString(cmdParsed.flags, "project") ?? flagString(topParsed.flags, "project");
   if (project) cmdParsed.flags["project"] = project;
-  // Propagate --help / --json / --quiet captured at the top level.
-  if (flagBool(flags, "help")) cmdParsed.flags["help"] = true;
-  if (flagBool(flags, "json")) cmdParsed.flags["json"] = true;
-  if (flagBool(flags, "quiet")) cmdParsed.flags["quiet"] = true;
+  if (flagBool(topParsed.flags, "help")) cmdParsed.flags["help"] = true;
+  if (flagBool(topParsed.flags, "json")) cmdParsed.flags["json"] = true;
+  if (flagBool(topParsed.flags, "quiet")) cmdParsed.flags["quiet"] = true;
+
+  setOutputOpts({
+    json: flagBool(cmdParsed.flags, "json"),
+    quiet: flagBool(cmdParsed.flags, "quiet"),
+  });
 
   if (flagBool(cmdParsed.flags, "help")) {
-    printCommandHelp(groupName, subName ?? "", cmd);
+    printCommandHelp(groupName, matchedSub ?? "", cmd);
     return;
   }
 
@@ -116,7 +148,7 @@ function printRootHelp(): void {
     "  rogeriq auth login --api-key riq_xxx",
     "  RIQ_API_KEY=riq_xxx rogeriq conversations list",
     "",
-    "AI agents: see AGENTS.md or run `rogeriq mcp` for an MCP server.",
+    "AI agents: see AGENTS.md, run `rogeriq mcp` (stdio), or `rogeriq mcp --remote` (hosted HTTP).",
   );
   process.stdout.write(lines.join("\n") + "\n");
 }
@@ -131,7 +163,8 @@ function printGroupHelp(name: string, group: typeof commands[keyof typeof comman
 }
 
 function printCommandHelp(group: string, sub: string, cmd: Command): void {
-  const lines = [`rogeriq ${group} ${sub} — ${cmd.summary ?? ""}`];
+  const heading = sub ? `rogeriq ${group} ${sub}` : `rogeriq ${group}`;
+  const lines = [`${heading} — ${cmd.summary ?? ""}`];
   if (cmd.usage) lines.push("", `Usage: ${cmd.usage}`);
   if (cmd.flags?.length) {
     lines.push("", "Flags:");

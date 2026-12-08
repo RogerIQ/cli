@@ -35,11 +35,12 @@ export const kb: CommandGroup = {
     },
     create: {
       summary: "Create an article",
-      usage: "rogeriq kb create --title 'Title' [--content-file path.md] [--content 'inline'] [--category-id ...]",
+      usage: "rogeriq kb create --title 'Title' [--content-file path.md] [--content 'inline'] [--category ...] [--status draft|published]",
       flags: [
         { name: "title", type: "string" },
         { name: "content", type: "string" },
         { name: "content-file", type: "string" },
+        { name: "category", type: "string" },
         { name: "category-id", type: "string" },
         { name: "status", type: "string" },
       ],
@@ -52,7 +53,8 @@ export const kb: CommandGroup = {
         if (flags["content-file"]) content = readFileSync(flags["content-file"] as string, "utf8");
         if (!content) throw new CliError("--content or --content-file is required", "MISSING_CONTENT", 1);
         const body: Record<string, unknown> = { title, content };
-        if (flags["category-id"]) body["category_id"] = flags["category-id"];
+        const category = (flags["category"] ?? flags["category-id"]) as string | undefined;
+        if (category) body["category"] = category;
         if (flags["status"]) body["status"] = flags["status"];
         const res = await client.post<unknown>(`/api/v1/projects/${pid}/kb/articles`, body);
         emit((res.raw as { data?: unknown })?.data ?? res.raw);
@@ -60,11 +62,13 @@ export const kb: CommandGroup = {
     },
     update: {
       summary: "Update an article",
-      usage: "rogeriq kb update <id> [--title ...] [--content-file ...] [--status published|draft]",
+      usage: "rogeriq kb update <id> [--title ...] [--content-file ...] [--category ...] [--status published|draft]",
       flags: [
         { name: "title", type: "string" },
         { name: "content", type: "string" },
         { name: "content-file", type: "string" },
+        { name: "category", type: "string" },
+        { name: "category-id", type: "string" },
         { name: "status", type: "string" },
       ],
       async run({ positional, flags }) {
@@ -76,6 +80,8 @@ export const kb: CommandGroup = {
         if (flags["title"]) body["title"] = flags["title"];
         if (flags["content-file"]) body["content"] = readFileSync(flags["content-file"] as string, "utf8");
         else if (flags["content"]) body["content"] = flags["content"];
+        const category = (flags["category"] ?? flags["category-id"]) as string | undefined;
+        if (category) body["category"] = category;
         if (flags["status"]) body["status"] = flags["status"];
         if (Object.keys(body).length === 0) throw new CliError("No updates provided", "NO_UPDATES", 1);
         const res = await client.patch<unknown>(`/api/v1/projects/${pid}/kb/articles/${id}`, body);
@@ -118,9 +124,32 @@ export const kb: CommandGroup = {
         emit((res.raw as { data?: unknown })?.data ?? res.raw);
       },
     },
+    "ingest-url": {
+      summary: "Ingest a URL into the knowledge base",
+      usage: "rogeriq kb ingest-url <url> [--category <cat>] [--status draft|published]",
+      flags: [
+        { name: "category", type: "string" },
+        { name: "status", type: "string" },
+      ],
+      async run({ positional, flags }) {
+        const [url] = positional;
+        if (!url) throw new CliError("Usage: rogeriq kb ingest-url <url> [--category <cat>] [--status draft|published]", "BAD_USAGE", 1);
+        const client = new ApiClient({ projectId: flags["project"] as string | undefined });
+        const pid = client.requireProject();
+        const body: Record<string, unknown> = { url };
+        if (flags["category"]) body["category"] = flags["category"];
+        if (flags["status"]) body["status"] = flags["status"];
+        const res = await client.post<unknown>(`/api/v1/projects/${pid}/kb/ingest-url`, body);
+        emit((res.raw as { data?: unknown })?.data ?? res.raw);
+      },
+    },
     ingest: {
       summary: "Ingest a URL or file as a KB article",
-      usage: "rogeriq kb ingest <url-or-file>",
+      usage: "rogeriq kb ingest <url-or-file> [--category <cat>] [--status draft|published]",
+      flags: [
+        { name: "category", type: "string" },
+        { name: "status", type: "string" },
+      ],
       async run({ positional, flags }) {
         const [target] = positional;
         if (!target) throw new CliError("Usage: rogeriq kb ingest <url-or-file>", "BAD_USAGE", 1);
@@ -128,13 +157,19 @@ export const kb: CommandGroup = {
         const pid = client.requireProject();
         const isUrl = /^https?:\/\//.test(target);
         if (isUrl) {
-          const res = await client.post<unknown>(`/api/projects/${pid}/kb/ingest-url`, { url: target });
+          const body: Record<string, unknown> = { url: target };
+          if (flags["category"]) body["category"] = flags["category"];
+          if (flags["status"]) body["status"] = flags["status"];
+          const res = await client.post<unknown>(`/api/v1/projects/${pid}/kb/ingest-url`, body);
           emit((res.raw as { data?: unknown })?.data ?? res.raw);
         } else {
           statSync(target);
           const content = readFileSync(target, "utf8");
           const title = target.split("/").pop()!.replace(/\.[^.]+$/, "");
-          const res = await client.post<unknown>(`/api/v1/projects/${pid}/kb/articles`, { title, content });
+          const body: Record<string, unknown> = { title, content };
+          if (flags["category"]) body["category"] = flags["category"];
+          if (flags["status"]) body["status"] = flags["status"];
+          const res = await client.post<unknown>(`/api/v1/projects/${pid}/kb/articles`, body);
           emit((res.raw as { data?: unknown })?.data ?? res.raw);
         }
       },
