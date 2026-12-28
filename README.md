@@ -58,7 +58,7 @@ export RIQ_PROJECT_ID=prj_xxx
 rogeriq auth whoami
 rogeriq projects list
 rogeriq projects use prj_xxx
-rogeriq conversations list --status open
+rogeriq conversations list --folder waiting --sort waited   # who waits longest comes first
 rogeriq conversations reply con_xxx "Thanks, looking into it now."
 rogeriq conversations resolve con_xxx
 
@@ -117,6 +117,7 @@ analytics     overview | report-views
 status        (project status overview)
 
 mcp           Run as an MCP server (stdio) — for Claude Desktop / Claude Code
+mcp config    How to connect to the hosted server instead, with nothing to install
 mcp list-tools
 ```
 

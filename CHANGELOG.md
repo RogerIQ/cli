@@ -27,12 +27,14 @@ All flags work now.
 - `drafts`: list, generate, approve and discard the replies Roger drafted.
 - `memory`: what Roger should always know, and notes about a customer.
 - `approvals`: list, approve and reject actions that wait for a person.
+- `conversations list` takes `--folder`, `--sort` and `--order`.
+  `--folder waiting --sort waited` lists the customers who wait, longest first.
 - `kb ingest-url <url>` with `--category` and `--status`.
 - `integrations connect` takes `--config`, `--url`, `--email`, `--token`,
   `--api-key` and `--secret-key`, and connects right away. Without them it gives an
   install link, which `integrations install-url` does too.
-- `mcp --remote` prints how to connect to the hosted server at
-  `https://api.rogeriq.com/mcp`.
+- `mcp --remote` prints how to connect Claude Code, Claude Desktop, Cursor and
+  Codex to the hosted server at `https://api.rogeriq.com/mcp`.
 - `mcp` has 33 tools instead of 20, says which of them only read, and speaks
   protocol `2025-06-18`.
 
@@ -50,6 +52,9 @@ All flags work now.
   `analytics overview`. The old names still work. `widget set --launcher` is gone.
 - A flag that the command doesn't know stops it, with exit code 1. Before, it was
   skipped, so `reply ... --internl` sent the note to the customer.
+
+- `kb search --quiet` prints the IDs of the articles it finds. Before, it printed
+  nothing.
 
 ## 0.3.0 — 2026-05-17
 

@@ -121,7 +121,7 @@ export const kb: CommandGroup = {
         const client = new ApiClient({ projectId: flags["project"] as string | undefined });
         const pid = client.requireProject();
         const res = await client.get<unknown>(`/api/v1/projects/${pid}/kb/search?q=${encodeURIComponent(q)}`);
-        emit((res.raw as { data?: unknown })?.data ?? res.raw);
+        emit((res.raw as { data?: unknown })?.data ?? res.raw, { idField: "sourceId" });
       },
     },
     "ingest-url": {

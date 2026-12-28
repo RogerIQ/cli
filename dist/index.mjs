@@ -955,13 +955,31 @@ function buildQuery(params) {
   const s = u.toString();
   return s ? `?${s}` : "";
 }
+var FOLDERS = ["waiting", "mine", "unassigned", "assigned", "open", "pending", "snoozed", "closed", "spam", "all", "chat", "needs_attention", "drafts"];
+var SORTS = ["created_at", "updated_at", "subject", "status", "priority", "channel", "snoozed_until", "waiting_since", "waited"];
+function oneOf(flags, name, known) {
+  const value = flags[name];
+  if (value && !known.includes(value)) {
+    throw new CliError(`Unknown --${name} "${value}". Use one of: ${known.join(", ")}`, "BAD_USAGE", 1);
+  }
+  return value;
+}
 var conversations = {
   summary: "Manage tickets / conversations",
   subcommands: {
     list: {
       summary: "List conversations (uses v1 public API)",
-      usage: "rogeriq conversations list [--status open|snoozed|resolved|closed] [--priority ...] [--channel ...] [--q 'search'] [--limit 50] [--cursor ...]",
+      usage: `rogeriq conversations list [--folder waiting] [--sort waited] [--order asc|desc] [--status open|snoozed|resolved|closed] [--priority ...] [--channel ...] [--q 'search'] [--limit 50] [--cursor ...]
+
+--folder  ${FOLDERS.join(", ")}
+--sort    ${SORTS.join(", ")}
+
+Who has waited longest comes first with --folder waiting --sort waited.
+--sort waiting_since puts the urgent ones before them. Both ignore --order.`,
       flags: [
+        { name: "folder", type: "string" },
+        { name: "sort", type: "string" },
+        { name: "order", type: "string" },
         { name: "status", type: "string" },
         { name: "priority", type: "string" },
         { name: "channel", type: "string" },
@@ -975,6 +993,9 @@ var conversations = {
         const client = new ApiClient({ projectId: flags["project"] });
         const pid = client.requireProject();
         const qs = buildQuery({
+          folder: oneOf(flags, "folder", FOLDERS),
+          sort: oneOf(flags, "sort", SORTS),
+          order: oneOf(flags, "order", ["asc", "desc"]),
           status: flags["status"],
           priority: flags["priority"],
           channel: flags["channel"],
@@ -1519,7 +1540,7 @@ var kb = {
         const client = new ApiClient({ projectId: flags["project"] });
         const pid = client.requireProject();
         const res = await client.get(`/api/v1/projects/${pid}/kb/search?q=${encodeURIComponent(q)}`);
-        emit(res.raw?.data ?? res.raw);
+        emit(res.raw?.data ?? res.raw, { idField: "sourceId" });
       }
     },
     "ingest-url": {
@@ -3139,7 +3160,10 @@ function buildRemoteMcpConfig(opts = {}) {
     transport: "streamable-http",
     protocolVersion: MCP_PROTOCOL_VERSION,
     claude_code: {
-      cli: `claude mcp add --transport http rogeriq ${REMOTE_MCP_URL} --header "Authorization: Bearer YOUR_RIQ_API_KEY"`,
+      cli: [
+        `claude mcp add --transport http rogeriq ${REMOTE_MCP_URL}`,
+        ...Object.entries(headers).map(([name, value]) => `--header "${name}: ${value}"`)
+      ].join(" "),
       mcpServers: {
         rogeriq: {
           type: "http",
@@ -3148,13 +3172,14 @@ function buildRemoteMcpConfig(opts = {}) {
         }
       }
     },
+    // Claude Desktop's config file only takes servers that run on the computer.
     claude_desktop: {
-      mcpServers: {
-        rogeriq: {
-          url: REMOTE_MCP_URL,
-          headers
-        }
-      }
+      steps: [
+        "Open https://claude.ai/customize/connectors, or Customize > Connectors in the app.",
+        `Press Add, then Add custom connector, and paste ${REMOTE_MCP_URL}.`,
+        "Press Continue, Add and Connect, and sign in to RogerIQ. You need no API key.",
+        "On a Team or Enterprise plan an owner adds it first, under Organization settings > Connectors."
+      ]
     },
     cursor: {
       mcpServers: {
@@ -3163,6 +3188,10 @@ function buildRemoteMcpConfig(opts = {}) {
           headers
         }
       }
+    },
+    codex: {
+      cli: `codex mcp add rogeriq --url ${REMOTE_MCP_URL}`,
+      cli_with_key: `codex mcp add rogeriq --url ${REMOTE_MCP_URL} --bearer-token-env-var RIQ_API_KEY`
     }
   };
 }
@@ -3185,7 +3214,7 @@ var mcp = {
       }
     },
     config: {
-      summary: "Print JSON snippets for connecting Claude Code / Claude Desktop / Cursor to hosted remote MCP",
+      summary: "Print how to connect Claude Code, Claude Desktop, Cursor and Codex to the hosted MCP server",
       usage: "rogeriq mcp config [--project <id>]",
       run({ flags }) {
         const config2 = buildRemoteMcpConfig({

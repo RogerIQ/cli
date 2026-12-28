@@ -10,13 +10,34 @@ function buildQuery(params: Record<string, string | undefined>): string {
   return s ? `?${s}` : "";
 }
 
+const FOLDERS = ["waiting", "mine", "unassigned", "assigned", "open", "pending", "snoozed", "closed", "spam", "all", "chat", "needs_attention", "drafts"];
+const SORTS = ["created_at", "updated_at", "subject", "status", "priority", "channel", "snoozed_until", "waiting_since", "waited"];
+
+/** The API skips a name it doesn't know and answers with every conversation. */
+function oneOf(flags: Record<string, unknown>, name: string, known: string[]): string | undefined {
+  const value = flags[name] as string | undefined;
+  if (value && !known.includes(value)) {
+    throw new CliError(`Unknown --${name} "${value}". Use one of: ${known.join(", ")}`, "BAD_USAGE", 1);
+  }
+  return value;
+}
+
 export const conversations: CommandGroup = {
   summary: "Manage tickets / conversations",
   subcommands: {
     list: {
       summary: "List conversations (uses v1 public API)",
-      usage: "rogeriq conversations list [--status open|snoozed|resolved|closed] [--priority ...] [--channel ...] [--q 'search'] [--limit 50] [--cursor ...]",
+      usage: `rogeriq conversations list [--folder waiting] [--sort waited] [--order asc|desc] [--status open|snoozed|resolved|closed] [--priority ...] [--channel ...] [--q 'search'] [--limit 50] [--cursor ...]
+
+--folder  ${FOLDERS.join(", ")}
+--sort    ${SORTS.join(", ")}
+
+Who has waited longest comes first with --folder waiting --sort waited.
+--sort waiting_since puts the urgent ones before them. Both ignore --order.`,
       flags: [
+        { name: "folder", type: "string" },
+        { name: "sort", type: "string" },
+        { name: "order", type: "string" },
         { name: "status", type: "string" },
         { name: "priority", type: "string" },
         { name: "channel", type: "string" },
@@ -30,6 +51,9 @@ export const conversations: CommandGroup = {
         const client = new ApiClient({ projectId: flags["project"] as string | undefined });
         const pid = client.requireProject();
         const qs = buildQuery({
+          folder: oneOf(flags, "folder", FOLDERS),
+          sort: oneOf(flags, "sort", SORTS),
+          order: oneOf(flags, "order", ["asc", "desc"]),
           status: flags["status"] as string,
           priority: flags["priority"] as string,
           channel: flags["channel"] as string,

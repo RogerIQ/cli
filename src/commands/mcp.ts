@@ -700,7 +700,10 @@ export function buildRemoteMcpConfig(opts: { projectId?: string } = {}): Record<
     transport: "streamable-http",
     protocolVersion: MCP_PROTOCOL_VERSION,
     claude_code: {
-      cli: `claude mcp add --transport http rogeriq ${REMOTE_MCP_URL} --header "Authorization: Bearer YOUR_RIQ_API_KEY"`,
+      cli: [
+        `claude mcp add --transport http rogeriq ${REMOTE_MCP_URL}`,
+        ...Object.entries(headers).map(([name, value]) => `--header "${name}: ${value}"`),
+      ].join(" "),
       mcpServers: {
         rogeriq: {
           type: "http",
@@ -709,13 +712,14 @@ export function buildRemoteMcpConfig(opts: { projectId?: string } = {}): Record<
         },
       },
     },
+    // Claude Desktop's config file only takes servers that run on the computer.
     claude_desktop: {
-      mcpServers: {
-        rogeriq: {
-          url: REMOTE_MCP_URL,
-          headers,
-        },
-      },
+      steps: [
+        "Open https://claude.ai/customize/connectors, or Customize > Connectors in the app.",
+        `Press Add, then Add custom connector, and paste ${REMOTE_MCP_URL}.`,
+        "Press Continue, Add and Connect, and sign in to RogerIQ. You need no API key.",
+        "On a Team or Enterprise plan an owner adds it first, under Organization settings > Connectors.",
+      ],
     },
     cursor: {
       mcpServers: {
@@ -724,6 +728,10 @@ export function buildRemoteMcpConfig(opts: { projectId?: string } = {}): Record<
           headers,
         },
       },
+    },
+    codex: {
+      cli: `codex mcp add rogeriq --url ${REMOTE_MCP_URL}`,
+      cli_with_key: `codex mcp add rogeriq --url ${REMOTE_MCP_URL} --bearer-token-env-var RIQ_API_KEY`,
     },
   };
 }
@@ -747,7 +755,7 @@ export const mcp: CommandGroup = {
       },
     },
     config: {
-      summary: "Print JSON snippets for connecting Claude Code / Claude Desktop / Cursor to hosted remote MCP",
+      summary: "Print how to connect Claude Code, Claude Desktop, Cursor and Codex to the hosted MCP server",
       usage: "rogeriq mcp config [--project <id>]",
       run({ flags }) {
         const config = buildRemoteMcpConfig({

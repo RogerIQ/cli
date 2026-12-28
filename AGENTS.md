@@ -60,11 +60,11 @@ vars instead.
 
 ### 1) Hosted Remote MCP (Streamable HTTP — zero local install)
 
-Connect Claude Code, Claude Desktop, or Cursor directly to the hosted MCP
-endpoint `https://api.rogeriq.com/mcp` using Bearer auth:
+Connect Claude Code, Claude Desktop, Cursor or Codex directly to the hosted MCP
+endpoint `https://api.rogeriq.com/mcp`, with an API key or by signing in:
 
 ```bash
-# Print ready-to-paste JSON configs for Claude Code, Claude Desktop, and Cursor
+# Print how to connect each of them
 rogeriq mcp --remote
 # or
 rogeriq mcp config
@@ -77,7 +77,20 @@ claude mcp add --transport http rogeriq https://api.rogeriq.com/mcp \
   --header "Authorization: Bearer $RIQ_API_KEY"
 ```
 
-**Claude Desktop / Cursor JSON config:**
+**Codex one-liner:**
+
+```bash
+codex mcp add rogeriq --url https://api.rogeriq.com/mcp
+```
+
+It opens the browser to sign in. To use a key instead, add
+`--bearer-token-env-var RIQ_API_KEY`.
+
+**Claude Desktop** takes no key, and its config file is only for servers that run
+on the computer. Open <https://claude.ai/customize/connectors>, press **Add**, then
+**Add custom connector**, paste `https://api.rogeriq.com/mcp` and sign in.
+
+**Cursor**, in `.cursor/mcp.json`:
 
 ```json
 {
@@ -122,6 +135,7 @@ Best for any agent harness that can invoke commands and read stdout:
 
 ```bash
 # Conversations & AI agent
+rogeriq conversations list --folder waiting --sort waited --json   # longest wait first
 rogeriq conversations list --status open --priority high --json
 rogeriq conversations reply con_xxx "On it — checking now."
 rogeriq agent models

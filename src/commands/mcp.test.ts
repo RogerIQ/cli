@@ -206,9 +206,22 @@ describe("MCP server v1.0", () => {
   it("prints remote Streamable HTTP MCP configs for --remote and config subcommand", async () => {
     const cfg = buildRemoteMcpConfig({ projectId: "prj_123" });
     expect(cfg["endpoint"]).toBe(REMOTE_MCP_URL);
-    expect(cfg).toHaveProperty("claude_code");
-    expect(cfg).toHaveProperty("claude_desktop");
-    expect(cfg).toHaveProperty("cursor");
+    const key = "Bearer YOUR_RIQ_API_KEY";
+    const headers = { Authorization: key, "X-Project-Id": "prj_123" };
+    expect(cfg["claude_code"]).toEqual({
+      cli: `claude mcp add --transport http rogeriq ${REMOTE_MCP_URL} --header "Authorization: ${key}" --header "X-Project-Id: prj_123"`,
+      mcpServers: { rogeriq: { type: "http", url: REMOTE_MCP_URL, headers } },
+    });
+    expect(cfg["cursor"]).toEqual({ mcpServers: { rogeriq: { url: REMOTE_MCP_URL, headers } } });
+    expect(cfg["codex"]).toEqual({
+      cli: `codex mcp add rogeriq --url ${REMOTE_MCP_URL}`,
+      cli_with_key: `codex mcp add rogeriq --url ${REMOTE_MCP_URL} --bearer-token-env-var RIQ_API_KEY`,
+    });
+    // Its config file only takes servers that run on the computer itself, and a key has no place in it.
+    const desktop = cfg["claude_desktop"] as { steps: string[] };
+    expect(Object.keys(desktop)).toEqual(["steps"]);
+    expect(desktop.steps.join(" ")).toContain(REMOTE_MCP_URL);
+    expect(desktop.steps.join(" ")).toContain("Add custom connector");
 
     const chunks: string[] = [];
     const spy = vi.spyOn(process.stdout, "write").mockImplementation((c: string | Uint8Array) => {
@@ -220,6 +233,7 @@ describe("MCP server v1.0", () => {
 
     const parsed = JSON.parse(chunks.join(""));
     expect(parsed.endpoint).toBe("https://api.rogeriq.com/mcp");
-    expect(parsed.claude_desktop.mcpServers.rogeriq.headers.Authorization).toMatch(/^Bearer /);
+    expect(parsed).toEqual(buildRemoteMcpConfig());
+    expect(parsed.claude_code.cli).not.toContain("X-Project-Id");
   });
 });

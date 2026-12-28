@@ -408,4 +408,54 @@ describe("flags of every command", () => {
     );
     expect([...read, ...shown].filter((flag) => !known.has(flag))).toEqual([]);
   });
+
+  it("conversations list sends the folder and the order", async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => jsonResponse({ data: [{ id: "con_1" }] }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const cmd = commands["conversations"]!.subcommands["list"]!;
+    const list = async (...argv: string[]) => {
+      const stdout = captureStdout();
+      try {
+        await cmd.run(parseArgs(argv, cmd.flags));
+      } finally {
+        stdout.restore();
+      }
+    };
+
+    await list("--folder", "waiting", "--sort", "waited");
+    await list("--sort", "created_at", "--order", "asc");
+    expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
+      "https://api.example.com/api/v1/projects/prj_test/conversations?folder=waiting&sort=waited",
+      "https://api.example.com/api/v1/projects/prj_test/conversations?sort=created_at&order=asc",
+    ]);
+
+    // The API skips a name it doesn't know, and a script would go through every conversation.
+    await expect(list("--folder", "wating")).rejects.toThrow('Unknown --folder "wating". Use one of: waiting, mine,');
+    await expect(list("--sort", "oldest")).rejects.toThrow('Unknown --sort "oldest". Use one of: created_at,');
+    await expect(list("--order", "up")).rejects.toThrow('Unknown --order "up". Use one of: asc, desc');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("kb search shows the columns the API sends, and with --quiet the ids", async () => {
+    const hit = { sourceType: "kb_article", sourceId: "kba_1", title: "Refunds", text: "Refunds take 3 days.", score: 0.82, chunkIndex: 0 };
+    globalThis.fetch = vi.fn().mockImplementation(async () => jsonResponse({ data: [hit] })) as unknown as typeof fetch;
+    const search = async () => {
+      const stdout = captureStdout();
+      await commands["kb"]!.subcommands["search"]!.run({ positional: ["refund"], flags: {} });
+      stdout.restore();
+      return stdout.out.join("");
+    };
+
+    const isTTY = process.stdout.isTTY;
+    process.stdout.isTTY = true;
+    setOutputOpts({ json: false, quiet: false });
+    const [header, , row] = (await search()).split("\n");
+    process.stdout.isTTY = isTTY;
+    expect(header!.split(/\s+/).filter(Boolean)).toEqual(["sourceType", "sourceId", "title", "text", "score", "chunkIndex"]);
+    expect(row).toContain("kba_1");
+    expect(row).toContain("Refunds take 3 days.");
+
+    setOutputOpts({ json: false, quiet: true });
+    expect(await search()).toBe("kba_1\n");
+  });
 });
