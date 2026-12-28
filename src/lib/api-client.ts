@@ -11,7 +11,7 @@ export interface ApiClientOptions {
   apiKey?: string;
   /** Override per-request. Otherwise loaded from config / env. */
   projectId?: string;
-  /** Maximum retries on 429 / transient 5xx / network errors (default: 2). */
+  /** Maximum retries on 429 / transient 5xx / network errors (default: 2). A POST is only repeated after a 429 or without a connection. */
   maxRetries?: number;
   /** Per-attempt request timeout in milliseconds (default: 30000). */
   timeoutMs?: number;
@@ -81,6 +81,9 @@ export class ApiClient {
     const serializedBody = body === undefined ? undefined : JSON.stringify(body);
     const callerSignal = init.signal ?? undefined;
 
+    // A POST sends or makes something. Once it may have arrived, a second one can be a second reply to a customer.
+    const mayRepeat = method.toUpperCase() !== "POST";
+
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       const signal = buildRequestSignal(this.timeoutMs, callerSignal);
 
@@ -94,7 +97,7 @@ export class ApiClient {
           signal,
         });
       } catch (e) {
-        if (!callerSignal?.aborted && attempt < this.maxRetries) {
+        if (!callerSignal?.aborted && attempt < this.maxRetries && (mayRepeat || neverConnected(e))) {
           await sleep(computeJitteredBackoffMs(attempt));
           continue;
         }
@@ -149,7 +152,7 @@ export class ApiClient {
           continue;
         }
 
-        if (canRetry && TRANSIENT_5XX_STATUSES.has(res.status)) {
+        if (canRetry && mayRepeat && TRANSIENT_5XX_STATUSES.has(res.status)) {
           const delayMs =
             retryAfter !== undefined && retryAfter <= MAX_RETRY_AFTER_SECONDS
               ? retryAfter === 0
@@ -239,6 +242,18 @@ function resolveRetryAfterSeconds(
     return Math.max(0, Math.ceil((dateMs - Date.now()) / 1000));
   }
   return undefined;
+}
+
+/** Nothing reached the server: the name wasn't found, or it took no connection. Node says so, a browser doesn't. */
+function neverConnected(error: unknown): boolean {
+  type Cause = { code?: string; syscall?: string; errors?: Cause[] };
+  const cause = (error as { cause?: Cause } | undefined)?.cause;
+  // One per address the name stands for.
+  const tries = cause?.errors ?? (cause ? [cause] : []);
+  return (
+    tries.length > 0 &&
+    tries.every((t) => t.syscall === "connect" || t.syscall === "getaddrinfo" || t.code === "UND_ERR_CONNECT_TIMEOUT")
+  );
 }
 
 function computeJitteredBackoffMs(attempt: number): number {

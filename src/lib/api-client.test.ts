@@ -164,4 +164,20 @@ describe("ApiClient", () => {
     const init = fetchMock.mock.calls[0]![1] as RequestInit;
     expect(init.signal).toBeInstanceOf(AbortSignal);
   });
+
+  it("sends a reply again only when the first one can't have arrived", async () => {
+    const failed = (cause: object) => Object.assign(new TypeError("fetch failed"), { cause });
+    const calls = async (first: Response | Error) => {
+      const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ data: { id: "msg_1" } }));
+      if (first instanceof Error) fetchMock.mockRejectedValueOnce(first);
+      else fetchMock.mockResolvedValueOnce(first);
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+      await new ApiClient().post("/api/x", { content: "On its way." }).catch(() => undefined);
+      return fetchMock.mock.calls.length;
+    };
+    expect(await calls(jsonResponse({ error: "bad gateway" }, { status: 502 }))).toBe(1);
+    expect(await calls(failed({ code: "UND_ERR_SOCKET" }))).toBe(1);
+    expect(await calls(failed({ code: "ECONNREFUSED", syscall: "connect" }))).toBe(2);
+    expect(await calls(jsonResponse({ error: "rl", retry_after: 0 }, { status: 429 }))).toBe(2);
+  });
 });

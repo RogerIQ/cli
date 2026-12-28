@@ -290,6 +290,7 @@ var ApiClient = class {
     if (body !== void 0) headers["Content-Type"] = "application/json";
     const serializedBody = body === void 0 ? void 0 : JSON.stringify(body);
     const callerSignal = init.signal ?? void 0;
+    const mayRepeat = method.toUpperCase() !== "POST";
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       const signal = buildRequestSignal(this.timeoutMs, callerSignal);
       let res;
@@ -302,7 +303,7 @@ var ApiClient = class {
           signal
         });
       } catch (e) {
-        if (!callerSignal?.aborted && attempt < this.maxRetries) {
+        if (!callerSignal?.aborted && attempt < this.maxRetries && (mayRepeat || neverConnected(e))) {
           await sleep(computeJitteredBackoffMs(attempt));
           continue;
         }
@@ -349,7 +350,7 @@ var ApiClient = class {
           await sleep(delayMs);
           continue;
         }
-        if (canRetry && TRANSIENT_5XX_STATUSES.has(res.status)) {
+        if (canRetry && mayRepeat && TRANSIENT_5XX_STATUSES.has(res.status)) {
           const delayMs = retryAfter !== void 0 && retryAfter <= MAX_RETRY_AFTER_SECONDS ? retryAfter === 0 ? 0 : retryAfter * 1e3 + Math.floor(Math.random() * 100) : computeJitteredBackoffMs(attempt);
           await sleep(delayMs);
           continue;
@@ -426,6 +427,11 @@ function resolveRetryAfterSeconds(bodyRetryAfter, headerValue) {
     return Math.max(0, Math.ceil((dateMs - Date.now()) / 1e3));
   }
   return void 0;
+}
+function neverConnected(error) {
+  const cause = error?.cause;
+  const tries = cause?.errors ?? (cause ? [cause] : []);
+  return tries.length > 0 && tries.every((t) => t.syscall === "connect" || t.syscall === "getaddrinfo" || t.code === "UND_ERR_CONNECT_TIMEOUT");
 }
 function computeJitteredBackoffMs(attempt) {
   const baseMs = 200 * Math.pow(2, attempt);

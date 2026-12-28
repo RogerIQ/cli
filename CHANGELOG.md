@@ -1,5 +1,54 @@
 # Changelog
 
+## 1.0.0 (not released yet)
+
+### Fixed: 0.3.0 ignored the flags of every command
+
+0.3.0 read the flags of a command and then dropped them without a word. Only
+`--json`, `--quiet`, `--project`, `--help` and `--version` worked. If you use
+0.3.0 in a script, look at what it did:
+
+- **`conversations reply <id> "..." --internal` and `messages send ... --internal`
+  sent the note to the customer.** It went out as a normal reply.
+- `conversations list --status open --priority low` gave the newest
+  conversations, whatever their status. A loop that resolved the result resolved
+  the wrong ones.
+- `keys create <name> --scopes kb:write` made a key that may read and change
+  everything. Look at your keys, and revoke the ones that should be narrower.
+- `agent config --mode off` printed the settings and changed nothing.
+- `auth login --api-key riq_...` opened the browser. `RIQ_API_KEY` did work.
+- `kb create`, `forms create`, `webhooks create` and `contacts upsert` said that a
+  flag was missing.
+
+All flags work now.
+
+### Added
+
+- `drafts`: list, generate, approve and discard the replies Roger drafted.
+- `memory`: what Roger should always know, and notes about a customer.
+- `approvals`: list, approve and reject actions that wait for a person.
+- `kb ingest-url <url>` with `--category` and `--status`.
+- `integrations connect` takes `--config`, `--url`, `--email`, `--token`,
+  `--api-key` and `--secret-key`, and connects right away. Without them it gives an
+  install link, which `integrations install-url` does too.
+- `mcp --remote` prints how to connect to the hosted server at
+  `https://api.rogeriq.com/mcp`.
+- `mcp` has 33 tools instead of 20, says which of them only read, and speaks
+  protocol `2025-06-18`.
+
+### Changed
+
+- A call that gets a 429 is repeated twice at most. 0.3.0 repeated it without end
+  while the wait was 30 seconds or less.
+- `GET`, `PATCH`, `PUT` and `DELETE` are also repeated after a 500, 502, 503 or 504
+  and after a network error. A `POST` isn't, unless there was no connection at all:
+  the reply may have been sent already.
+- A call stops after 30 seconds.
+- New names for some flags: `--color` for `--primary-color` and `--greeting` for
+  `--welcome-message` in `widget set`, `--fields` and `--fields-file` for
+  `--schema` and `--schema-file` in `forms`, `--days` for `--period` in
+  `analytics overview`. The old names still work. `widget set --launcher` is gone.
+
 ## 0.3.0 — 2026-05-17
 
 ### Added

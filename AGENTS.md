@@ -52,6 +52,9 @@ vars instead.
 - Rate limits: the API returns `X-RateLimit-Remaining` headers and on 429
   the CLI auto-retries with bounded jittered backoff. Agents don't need to
   handle 429 manually for short waits.
+- After a 5xx or a broken connection the CLI repeats everything but a POST:
+  a reply may have been sent already, so look at the conversation before you
+  send it again.
 
 ## Three ways to use RogerIQ from an agent
 
