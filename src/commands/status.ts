@@ -10,17 +10,20 @@ export const status: CommandGroup = {
       async run({ flags }) {
         const client = new ApiClient({ projectId: flags["project"] as string | undefined });
         const pid = client.requireProject();
-        const [counts, agent, overview] = await Promise.all([
-          client.get<unknown>(`/api/projects/${pid}/conversations/count`).catch((e) => ({ raw: { error: e.message } })),
-          client.get<unknown>(`/api/projects/${pid}/agent/status`).catch((e) => ({ raw: { error: e.message } })),
-          client.get<unknown>(`/api/projects/${pid}/analytics/overview`).catch((e) => ({ raw: { error: e.message } })),
+        const parts = await Promise.allSettled([
+          client.get<unknown>(`/api/projects/${pid}/conversations/count`),
+          client.get<unknown>(`/api/projects/${pid}/agent/status`),
+          client.get<unknown>(`/api/projects/${pid}/analytics/overview`),
         ]);
-        emit({
-          project_id: pid,
-          conversations: (counts.raw as { data?: unknown })?.data ?? counts.raw,
-          agent: (agent.raw as { data?: unknown })?.data ?? agent.raw,
-          analytics: (overview.raw as { data?: unknown })?.data ?? overview.raw,
-        });
+        const [conversations, agent, analytics] = parts.map((part) =>
+          part.status === "fulfilled"
+            ? ((part.value.raw as { data?: unknown })?.data ?? part.value.raw)
+            : { error: (part.reason as Error).message },
+        );
+        emit({ project_id: pid, conversations, agent, analytics });
+        // What worked is shown, and a script still learns that something didn't.
+        const failed = parts.find((part) => part.status === "rejected");
+        if (failed) throw failed.reason;
       },
     },
   },

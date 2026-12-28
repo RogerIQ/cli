@@ -52,6 +52,8 @@ All flags work now.
   `analytics overview`. The old names still work. `widget set --launcher` is gone.
 - A flag that the command doesn't know stops it, with exit code 1. Before, it was
   skipped, so `reply ... --internl` sent the note to the customer.
+- `status` ends with the exit code of a call that failed. Before, it always ended
+  with 0.
 
 - `kb search --quiet` prints the IDs of the articles it finds. Before, it printed
   nothing.

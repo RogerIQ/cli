@@ -38,6 +38,28 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("status", () => {
+  it("shows what worked and fails like any other call when a part didn't", async () => {
+    globalThis.fetch = vi.fn(async (url: string) =>
+      url.endsWith("/agent/status")
+        ? jsonResponse({ error: "Insufficient scope", code: "INSUFFICIENT_SCOPE" }, 403)
+        : jsonResponse({ data: { open: 2 } }),
+    ) as unknown as typeof fetch;
+
+    const stdout = captureStdout();
+    const run = commands["status"]!.subcommands["_default"]!.run({ positional: [], flags: {} });
+    await expect(run).rejects.toMatchObject({ code: "INSUFFICIENT_SCOPE", exitCode: 3 });
+    stdout.restore();
+
+    expect(JSON.parse(stdout.out.join(""))).toEqual({
+      project_id: "prj_test",
+      conversations: { open: 2 },
+      agent: { error: "Insufficient scope" },
+      analytics: { open: 2 },
+    });
+  });
+});
+
 describe("CLI fixed commands", () => {
   it("agent models calls /api/v1/models and falls back to /api/projects/models on 404", async () => {
     const fetchMock = vi
