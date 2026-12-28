@@ -48,6 +48,8 @@ All flags work now.
   `--welcome-message` in `widget set`, `--fields` and `--fields-file` for
   `--schema` and `--schema-file` in `forms`, `--days` for `--period` in
   `analytics overview`. The old names still work. `widget set --launcher` is gone.
+- A flag that the command doesn't know stops it, with exit code 1. Before, it was
+  skipped, so `reply ... --internl` sent the note to the customer.
 
 ## 0.3.0 — 2026-05-17
 

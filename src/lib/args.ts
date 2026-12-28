@@ -1,3 +1,5 @@
+import { CliError } from "./errors.js";
+
 /**
  * Tiny zero-dep argv parser. Just what the CLI needs.
  * Supports: --flag, --key=value, --key value, -k (short alias), positional args, --.
@@ -38,6 +40,7 @@ export function parseArgs(argv: string[], specs: FlagSpec[] = []): ParsedArgs {
       const name = eq >= 0 ? tok.slice(2, eq) : tok.slice(2);
       const inline = eq >= 0 ? tok.slice(eq + 1) : undefined;
       const spec = byLong.get(name);
+      if (!spec) throw unknownFlag(`--${name}`, specs);
       i = applyFlag(flags, name, spec, inline, argv, i);
       continue;
     }
@@ -45,8 +48,8 @@ export function parseArgs(argv: string[], specs: FlagSpec[] = []): ParsedArgs {
     if (tok.startsWith("-") && tok.length > 1) {
       const name = tok.slice(1);
       const spec = byShort.get(name);
-      const longName = spec?.name ?? name;
-      i = applyFlag(flags, longName, spec, undefined, argv, i);
+      if (!spec) throw unknownFlag(tok, specs);
+      i = applyFlag(flags, spec.name, spec, undefined, argv, i);
       continue;
     }
 
@@ -57,15 +60,43 @@ export function parseArgs(argv: string[], specs: FlagSpec[] = []): ParsedArgs {
   return { positional, flags };
 }
 
+/**
+ * A flag we don't know stops the command. `--internl` that is only skipped
+ * would send a note for the team to the customer.
+ */
+function unknownFlag(given: string, specs: FlagSpec[]): CliError {
+  const close = specs
+    .map((s) => ({ name: `--${s.name}`, away: distance(given, `--${s.name}`) }))
+    .sort((a, b) => a.away - b.away)[0];
+  const hint =
+    close && close.away <= 2
+      ? ` Did you mean ${close.name}?`
+      : " See --help. If this is text and not a flag, put -- before it.";
+  return new CliError(`Unknown flag ${given}.${hint}`, "UNKNOWN_FLAG");
+}
+
+/** How many letters have to change to get from a to b. */
+function distance(a: string, b: string): number {
+  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) {
+      next[j] = Math.min(row[j]! + 1, next[j - 1]! + 1, row[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    row = next;
+  }
+  return row[b.length]!;
+}
+
 function applyFlag(
   flags: Record<string, string | boolean | string[]>,
   name: string,
-  spec: FlagSpec | undefined,
+  spec: FlagSpec,
   inline: string | undefined,
   argv: string[],
   i: number,
 ): number {
-  const type = spec?.type ?? (inline !== undefined ? "string" : "boolean");
+  const type = spec.type ?? "boolean";
 
   if (type === "boolean") {
     flags[name] = inline === undefined ? true : inline !== "false";
@@ -79,7 +110,10 @@ function applyFlag(
   } else {
     const next = argv[i + 1];
     if (next === undefined || next.startsWith("-")) {
-      throw new Error(`Flag --${name} requires a value`);
+      throw new CliError(
+        `Flag --${name} requires a value. If the value starts with -, write --${name}="${next ?? "-value"}"`,
+        "FLAG_NEEDS_VALUE",
+      );
     }
     value = next;
     i += 2;

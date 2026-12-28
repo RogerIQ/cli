@@ -1,5 +1,19 @@
 #!/usr/bin/env node
 
+// src/lib/errors.ts
+var CliError = class extends Error {
+  code;
+  exitCode;
+  requestId;
+  statusCode;
+  issues;
+  constructor(message, code = "CLI_ERROR", exitCode = 1) {
+    super(message);
+    this.code = code;
+    this.exitCode = exitCode;
+  }
+};
+
 // src/lib/args.ts
 function parseArgs(argv, specs = []) {
   const byLong = new Map(specs.map((s) => [s.name, s]));
@@ -18,14 +32,15 @@ function parseArgs(argv, specs = []) {
       const name = eq >= 0 ? tok.slice(2, eq) : tok.slice(2);
       const inline = eq >= 0 ? tok.slice(eq + 1) : void 0;
       const spec = byLong.get(name);
+      if (!spec) throw unknownFlag(`--${name}`, specs);
       i = applyFlag(flags, name, spec, inline, argv, i);
       continue;
     }
     if (tok.startsWith("-") && tok.length > 1) {
       const name = tok.slice(1);
       const spec = byShort.get(name);
-      const longName = spec?.name ?? name;
-      i = applyFlag(flags, longName, spec, void 0, argv, i);
+      if (!spec) throw unknownFlag(tok, specs);
+      i = applyFlag(flags, spec.name, spec, void 0, argv, i);
       continue;
     }
     positional.push(tok);
@@ -33,8 +48,24 @@ function parseArgs(argv, specs = []) {
   }
   return { positional, flags };
 }
+function unknownFlag(given, specs) {
+  const close = specs.map((s) => ({ name: `--${s.name}`, away: distance(given, `--${s.name}`) })).sort((a, b) => a.away - b.away)[0];
+  const hint = close && close.away <= 2 ? ` Did you mean ${close.name}?` : " See --help. If this is text and not a flag, put -- before it.";
+  return new CliError(`Unknown flag ${given}.${hint}`, "UNKNOWN_FLAG");
+}
+function distance(a, b) {
+  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) {
+      next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    row = next;
+  }
+  return row[b.length];
+}
 function applyFlag(flags, name, spec, inline, argv, i) {
-  const type = spec?.type ?? (inline !== void 0 ? "string" : "boolean");
+  const type = spec.type ?? "boolean";
   if (type === "boolean") {
     flags[name] = inline === void 0 ? true : inline !== "false";
     return i + 1;
@@ -46,7 +77,10 @@ function applyFlag(flags, name, spec, inline, argv, i) {
   } else {
     const next = argv[i + 1];
     if (next === void 0 || next.startsWith("-")) {
-      throw new Error(`Flag --${name} requires a value`);
+      throw new CliError(
+        `Flag --${name} requires a value. If the value starts with -, write --${name}="${next ?? "-value"}"`,
+        "FLAG_NEEDS_VALUE"
+      );
     }
     value = next;
     i += 2;
@@ -68,20 +102,6 @@ function flagString(flags, name, fallback) {
 function flagBool(flags, name) {
   return flags[name] === true;
 }
-
-// src/lib/errors.ts
-var CliError = class extends Error {
-  code;
-  exitCode;
-  requestId;
-  statusCode;
-  issues;
-  constructor(message, code = "CLI_ERROR", exitCode = 1) {
-    super(message);
-    this.code = code;
-    this.exitCode = exitCode;
-  }
-};
 
 // src/lib/output.ts
 var globalOpts = {};
@@ -3414,20 +3434,7 @@ async function main() {
     printCommandHelp(groupName, matchedSub ?? "", cmd);
     return;
   }
-  try {
-    await cmd.run(cmdParsed);
-  } catch (e) {
-    if (e instanceof CliError) {
-      logError(e);
-      process.exit(e.exitCode);
-    }
-    if (e instanceof Error) {
-      logError(e);
-      process.exit(1);
-    }
-    process.stderr.write(String(e) + "\n");
-    process.exit(1);
-  }
+  await cmd.run(cmdParsed);
 }
 function printRootHelp() {
   const lines = [
@@ -3482,4 +3489,8 @@ function printCommandHelp(group, sub, cmd) {
   }
   process.stdout.write(lines.join("\n") + "\n");
 }
-main();
+main().catch((e) => {
+  const error = e instanceof Error ? e : new Error(String(e));
+  logError(error);
+  process.exit(error instanceof CliError ? error.exitCode : 1);
+});

@@ -394,3 +394,18 @@ describe("CLI v1.0 new command groups", () => {
     expect(blockchainBody).toEqual({ chains: ["ethereum", "base"] });
   });
 });
+
+describe("flags of every command", () => {
+  const all = Object.entries(commands).flatMap(([group, { subcommands }]) =>
+    Object.entries(subcommands).map(([name, command]) => [`${group} ${name}`, command] as const),
+  );
+
+  it.each(all)("%s knows the flags it reads and shows", (_, command) => {
+    const known = new Set(["json", "quiet", "help", "version", "project", ...(command.flags ?? []).map((flag) => flag.name)]);
+    const read = [...command.run.toString().matchAll(/flags,\s*"([a-z-]+)"|flags\["([a-z-]+)"\]/g)].map((m) => m[1] ?? m[2]!);
+    const shown = [command.usage ?? "", ...(command.examples ?? [])].flatMap((text) =>
+      [...text.matchAll(/(?<=\s|\[)--([a-z][a-z-]*)/g)].map((m) => m[1]!),
+    );
+    expect([...read, ...shown].filter((flag) => !known.has(flag))).toEqual([]);
+  });
+});

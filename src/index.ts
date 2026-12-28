@@ -107,20 +107,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  try {
-    await cmd.run(cmdParsed);
-  } catch (e) {
-    if (e instanceof CliError) {
-      logError(e);
-      process.exit(e.exitCode);
-    }
-    if (e instanceof Error) {
-      logError(e);
-      process.exit(1);
-    }
-    process.stderr.write(String(e) + "\n");
-    process.exit(1);
-  }
+  await cmd.run(cmdParsed);
 }
 
 function printRootHelp(): void {
@@ -179,4 +166,8 @@ function printCommandHelp(group: string, sub: string, cmd: Command): void {
   process.stdout.write(lines.join("\n") + "\n");
 }
 
-main();
+main().catch((e: unknown) => {
+  const error = e instanceof Error ? e : new Error(String(e));
+  logError(error);
+  process.exit(error instanceof CliError ? error.exitCode : 1);
+});

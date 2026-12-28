@@ -50,6 +50,17 @@ describe("parseArgs", () => {
     ).toThrow(/requires a value/);
   });
 
+  it("stops at a flag it doesn't know", () => {
+    const specs = [{ name: "internal", type: "boolean" as const }, { name: "sender-type", type: "string" as const }];
+    expect(() => parseArgs(["con_1", "note", "--internl"], specs)).toThrow("Unknown flag --internl. Did you mean --internal?");
+    expect(() => parseArgs(["--colour=red"], specs)).toThrow(/Unknown flag --colour\. See --help/);
+    expect(() => parseArgs(["con_1", "- first point"], specs)).toThrow(/put -- before it/);
+    expect(parseArgs(["con_1", "--internal", "--", "- first point"], specs)).toEqual({
+      positional: ["con_1", "- first point"],
+      flags: { internal: true },
+    });
+  });
+
   it("mixed positional + flags", () => {
     const r = parseArgs(
       ["reply", "con_123", "--internal", "Hello world"],
