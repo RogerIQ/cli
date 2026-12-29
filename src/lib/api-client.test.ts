@@ -176,6 +176,7 @@ describe("ApiClient", () => {
       return fetchMock.mock.calls.length;
     };
     expect(await calls(jsonResponse({ error: "bad gateway" }, { status: 502 }))).toBe(1);
+    expect(await calls(jsonResponse({ error: "Blocked", code: "refused" }, { status: 422 }))).toBe(1);
     expect(await calls(failed({ code: "UND_ERR_SOCKET" }))).toBe(1);
     expect(await calls(failed({ code: "ECONNREFUSED", syscall: "connect" }))).toBe(2);
     expect(await calls(jsonResponse({ error: "rl", retry_after: 0 }, { status: 429 }))).toBe(2);
