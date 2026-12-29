@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "description": "Command-line interface for RogerIQ. Manage conversations, projects, knowledge base, widget, integrations, and webhooks from your terminal or AI agents.",
   "license": "MIT",
-  "homepage": "https://docs.rogeriq.com/cli/install",
+  "homepage": "https://docs.rogeriq.com/cli/overview",
   "bugs": {
     "url": "https://github.com/RogerIQ/cli/issues"
   },
