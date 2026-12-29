@@ -2488,17 +2488,17 @@ var status = {
       async run({ flags }) {
         const client = new ApiClient({ projectId: flags["project"] });
         const pid = client.requireProject();
-        const [counts, agent2, overview] = await Promise.all([
-          client.get(`/api/projects/${pid}/conversations/count`).catch((e) => ({ raw: { error: e.message } })),
-          client.get(`/api/projects/${pid}/agent/status`).catch((e) => ({ raw: { error: e.message } })),
-          client.get(`/api/projects/${pid}/analytics/overview`).catch((e) => ({ raw: { error: e.message } }))
+        const parts = await Promise.allSettled([
+          client.get(`/api/projects/${pid}/conversations/count`),
+          client.get(`/api/projects/${pid}/agent/status`),
+          client.get(`/api/projects/${pid}/analytics/overview`)
         ]);
-        emit({
-          project_id: pid,
-          conversations: counts.raw?.data ?? counts.raw,
-          agent: agent2.raw?.data ?? agent2.raw,
-          analytics: overview.raw?.data ?? overview.raw
-        });
+        const [conversations2, agent2, analytics2] = parts.map(
+          (part) => part.status === "fulfilled" ? part.value.raw?.data ?? part.value.raw : { error: part.reason.message }
+        );
+        emit({ project_id: pid, conversations: conversations2, agent: agent2, analytics: analytics2 });
+        const failed = parts.find((part) => part.status === "rejected");
+        if (failed) throw failed.reason;
       }
     }
   }

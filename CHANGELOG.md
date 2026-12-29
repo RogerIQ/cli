@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0 (not released yet)
+## 1.0.0 (2026-12-29)
 
 ### Fixed: 0.3.0 ignored the flags of every command
 

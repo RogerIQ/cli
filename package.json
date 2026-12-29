@@ -13,7 +13,7 @@
   },
   "type": "module",
   "bin": {
-    "rogeriq": "./dist/index.mjs"
+    "rogeriq": "dist/index.mjs"
   },
   "files": [
     "dist",
@@ -25,7 +25,8 @@
     "build": "esbuild src/index.ts --bundle --platform=node --target=node18 --format=esm --outfile=dist/index.mjs --banner:js='#!/usr/bin/env node' --packages=external",
     "dev": "esbuild src/index.ts --bundle --platform=node --target=node18 --format=esm --outfile=dist/index.mjs --banner:js='#!/usr/bin/env node' --watch",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
   },
   "dependencies": {},
   "devDependencies": {
